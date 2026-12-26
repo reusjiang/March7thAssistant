@@ -1,11 +1,26 @@
 > [!WARNING]
 > **免责声明 · 本人自用魔改版**
 >
-> 本仓库是我基于 [moesnow/March7thAssistant](https://github.com/moesnow/March7thAssistant) 维护的个人 Fork。`custom` 分支加入了「黄金与机械」「寰宇蝗灾」等实验性功能，仅供本人自用。原作者未参与这些改动，请勿将魔改版的问题反馈给原项目。
+> 本仓库是我为自用、备份代码和同步上游更新而保留的 [moesnow/March7thAssistant](https://github.com/moesnow/March7thAssistant) 个人 Fork。
 >
-> 我不保证自动操作的准确性或账号安全。使用前请自行评估风险，因使用本版本产生的后果由使用者自行承担。需要原版请前往[原项目发布页](https://github.com/moesnow/March7thAssistant/releases)。
+> **我无意对外推广或另行分发此修改版**，不提供收费服务、代练或技术支持，也不承诺持续维护。个人改动由我自行维护，与原项目及游戏官方无关。请勿将修改版的问题反馈给原作者或原项目社区。
+>
+> **账号风险**　《崩坏：星穹铁道》[公平运营声明](https://sr.mihoyo.com/news/111246?nav=news&type=notice)明确禁止使用脚本。即使只通过图像识别和模拟键鼠操作，也可能被扣除违规收益、冻结账号或永久封禁。
+>
+> **操作风险**　「黄金与机械」和「寰宇蝗灾」扩展会接管键鼠，可能误选路线、消耗局内宇宙碎片或丢弃祝福。部分场景需要人工处理，无法保证通关或领齐奖励。详见[已知限制](./assets/docs/Expansion.md#已知限制)。
+>
+> **隐私提示**　原项目的[匿名使用统计](./assets/config/config.example.yaml#L827)默认开启，可将 `telemetry_enable` 设为 `false` 关闭。手动[上报问题](./assets/docs/Reference.md#上报问题)可能附带日志和游戏截图，请在分享前检查并移除敏感信息。
+>
+> 本修改版按现状提供，不保证运行稳定或账号安全。本声明不排除依法不能免除的责任。
 
-**自用版更新**　关闭助手后，在 `custom` 分支双击 [update.bat](./update.bat)。脚本会拉取本 Fork 的更新，合入上游 `main`，更新子模块、依赖和翻译，再将 `main` 和 `custom` 同步到自己的 Fork。遇到本地改动或合并冲突会停止，不会强制推送。
+**修改与许可**　我于 2026 年 12 月 26 日在 `custom` 分支加入上述两项实验性功能，次日加入自用同步脚本。后续改动见[提交记录](https://github.com/reusjiang/March7thAssistant/commits/custom/)。本项目沿用 [GNU GPLv3](./LICENSE)，自用说明不限制该许可证授予的权利。
+
+**个人维护备忘**　关闭助手后，在 `custom` 分支运行 [update.bat](./update.bat)。脚本会拉取本 Fork 的更新，合入上游 `main`，更新子模块、依赖和翻译，再将 `main` 和 `custom` 推送到本 Fork。遇到未提交的改动或合并冲突会停止，不会强制推送。
+
+---
+
+> [!NOTE]
+> **以下为原项目 README。** 下方的下载链接、安装命令、反馈渠道、交流群和赞赏入口均来自原项目。[原版发布包](https://github.com/moesnow/March7thAssistant/releases)不包含本 Fork 新增的实验性功能。
 
 <div align="center">
   <h1 align="center">

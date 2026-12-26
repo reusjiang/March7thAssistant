@@ -1,3 +1,12 @@
+> [!WARNING]
+> **免责声明 · 本人自用魔改版**
+>
+> 本仓库是我基于 [moesnow/March7thAssistant](https://github.com/moesnow/March7thAssistant) 维护的个人 Fork。`custom` 分支加入了「黄金与机械」「寰宇蝗灾」等实验性功能，仅供本人自用。原作者未参与这些改动，请勿将魔改版的问题反馈给原项目。
+>
+> 我不保证自动操作的准确性或账号安全。使用前请自行评估风险，因使用本版本产生的后果由使用者自行承担。需要原版请前往[原项目发布页](https://github.com/moesnow/March7thAssistant/releases)。
+
+**自用版更新**　关闭助手后，在 `custom` 分支双击 [update.bat](./update.bat)。脚本会拉取本 Fork 的更新，合入上游 `main`，更新子模块、依赖和翻译，再将 `main` 和 `custom` 同步到自己的 Fork。遇到本地改动或合并冲突会停止，不会强制推送。
+
 <div align="center">
   <h1 align="center">
     <img src="./assets/screenshot/March7th.png" width="200">

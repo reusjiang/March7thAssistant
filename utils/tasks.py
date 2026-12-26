@@ -49,6 +49,8 @@ AVAILABLE_TASKS = {
 }
 
 CLI_ONLY_TASKS = {
+    "goldgears": "模拟宇宙·黄金与机械",
+    "swarm": "模拟宇宙·寰宇蝗灾",
     "adb_check": "ADB 自检",
 }
 
@@ -78,6 +80,8 @@ def task_is_supported(task_id, config=None):
     from module.config.platform import get_control_backend, get_ui_profile
 
     backend = get_control_backend(config)
+    if task_id in ("goldgears", "swarm"):
+        return sys.platform == "win32" and backend == "local" and get_ui_profile(config).name == "pc_1080"
     if sys.platform == "android" and backend == "cloud":
         return task_id in ANDROID_WEBCLOUD_TASKS
     if task_id == "adb_check":
@@ -132,6 +136,8 @@ TASK_NAMES = AVAILABLE_TASKS
 # （运行于 main.py 进程内、走同一套动作卡点），外部/自定义程序与更新、
 # 启动器、原生界面类子任务不支持暂停。判定逻辑见 RunController._resolvePauseSupport。
 PAUSABLE_TASKS = frozenset({
+    "goldgears",
+    "swarm",
     "main",
     "routine",
     "daily",

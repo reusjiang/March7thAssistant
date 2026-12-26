@@ -1,0 +1,582 @@
+"""两种模拟宇宙扩展共用的区域操作。由调用方核实模式、控制超时和复查进度。"""
+
+from __future__ import annotations
+
+import re
+
+import cv2
+import numpy as np
+
+from tasks.weekly import divergent_cards as cards
+from tasks.weekly import unknowable_ui as ui
+
+from .actions import Intervention, attack, click, hold, key, observe, sleep, turn_left
+
+
+_TITLE = (20, 15, 510, 175)
+_CENTER_TITLE = (550, 40, 1370, 210)
+_CHOICE_CONFIRM = (1430, 860, 1900, 1050)
+_EVENT_BOX = (1040, 175, 1900, 1010)
+_PROMPT = (1130, 540, 1650, 720)
+_KEYCAP = (1030, 540, 1140, 690)
+_FIELD = re.compile(
+    r"(?:第[一二三123—]位面[-·—:：]?(?:区域)?|区域)[-·—:：]?"
+    r"(战斗|精英|首领|自我认知|事件|遭遇|奖励|休整|交易|空白|冒险|虫群)"
+)
+_CHOICES = {
+    "选择祝福": "blessing",
+    "选择奇物": "relic",
+    "选择回响构音": "blessing",
+    "选择命途回响": "blessing",
+    "选择回响交错": "blessing",
+}
+_INTERACTIONS = ("事件", "觐见装置", "自我认知", "勤见装置", "认知装置", "位面传送装置", "前往下一位面", "离开模拟宇宙")
+_PROTECTED = ("开拓力", "沉浸器", "星琼", "古老梦华", "燃料", "购买", "复活装置", "下载装置")
+
+
+def _hotkey(name, default):
+    from module.config import cfg
+
+    return cfg.get_game_hotkey(name, default)
+
+
+def _blocked(frame):
+    # 弹框背后仍可能看得见选卡按钮和区域名称。
+    protected = _PROTECTED
+    if (frame.has("状态效果", area=(1610, 150, 1910, 315), contains=True)
+            and frame.has("休整", "交易", area=(0, 0, 460, 70))):
+        # 远处的装置名称不影响移动，走近后仍由交互区域禁止使用。
+        protected = tuple(p for p in _PROTECTED if p not in ("复活装置", "下载装置"))
+    return (frame.has("取消", "暂离", "继续进度", "放弃并结算", "结束并结算")
+            or frame.has(*protected, area=(400, 330, 1340, 850), contains=True))
+
+
+def _choice_title(frame):
+    for area in (_TITLE, _CENTER_TITLE):
+        title = frame.find(*_CHOICES, area=area)
+        if title:
+            return title.text
+    return None
+
+
+def _opening(frame, goal):
+    """开拓初始奖励的三张牌间距小于战后选卡，直接以牌面文字为准。"""
+    if not frame.has("开拓", area=(200, 720, 1720, 870)):
+        return False
+    preferred = "奇物" if "奇物" in (goal.get("target") or "") else "祝福"
+    options = [label for label in frame.texts((250, 500, 1700, 715))
+               if label.text.startswith("获得") and any(s in label.text for s in ("奇物", "祝福", "宇宙碎片"))]
+    if not options:
+        return False
+    choice = max(options, key=lambda label: (preferred in label.text, "奇物" in label.text))
+    if click(*choice.point) is False:
+        return False
+    sleep(.35)
+    current = observe()
+    confirm = current.find("确认", "确定", area=(750, 875, 1190, 1050))
+    if (confirm and not _blocked(current) and current.has("开拓", area=(200, 720, 1720, 870))
+            and current.has(choice.text, area=(250, 500, 1700, 715))):
+        click(*confirm.point)
+    return True
+
+
+def _columns(frame, kind):
+    """旧扩展的祝福间距是 408，奇物没有差分宇宙底部色带。用牌名核对列数。"""
+    if kind == "blessing":
+        titles = frame.texts((285, 440, 1635, 510))
+        layouts = ((552, 960, 1368), (756, 1164))
+    else:
+        titles = frame.texts((285, 250, 1635, 355))
+        layouts = ((490, 960, 1430), (725, 1195))
+    for centers in layouts:
+        if all(any(abs(label.point[0] - x) < 70 for label in titles) for x in centers):
+            return centers
+    if titles and all(abs(label.point[0] - 960) < 125 for label in titles):
+        return (960,)
+    return ()
+
+
+def _discard_options(frame, mode):
+    if (_blocked(frame) or not frame.has(mode, area=_TITLE) or not frame.has("丢弃祝福", area=_TITLE)
+            or not frame.has("请选择要丢弃的祝福", area=_CENTER_TITLE)
+            or not frame.has("确认", area=_CHOICE_CONFIRM)):
+        return ()
+    hsv = cv2.cvtColor(frame.pixels, cv2.COLOR_RGB2HSV)
+    options = []
+    for x in _columns(frame, "blessing"):
+        title = frame.texts((x-90, 440, x+90, 510))
+        path = frame.texts((x-90, 710, x+90, 775))
+        quality = cards._quality(hsv, x, 535, "blessing")
+        if len(title) != 1 or len(path) != 1 or not quality:
+            return ()
+        options.append((x, title[0].text, path[0].text.strip("「」【】[]"), cards.QUALITY[quality]))
+    return tuple(options)
+
+
+def discard_prompt(frame):
+    body = frame.texts((300, 220, 1640, 865))
+    if (len(body) == 4 and frame.has("提示", area=(850, 380, 1060, 450))
+            and frame.has("取消", area=(600, 620, 910, 725))
+            and frame.has("确认", area=(1020, 620, 1350, 725))):
+        for row in frame.texts((680, 470, 1250, 580)):
+            if match := re.fullmatch(r"确认丢弃祝福「([^「」]{1,30})」[？?]", row.text):
+                return match[1]
+    return None
+
+
+def _discard(frame, mode, goal):
+    """事件强制丢弃一张局内祝福。优先保留高星和当前命途，牌面变化时不确认。"""
+    options = _discard_options(frame, mode)
+    if not options or options != _discard_options(observe(), mode):
+        return False
+    x, title, _, _ = min(options, key=lambda opt: (opt[3], goal.get("path", "") in opt[2]))
+    if not click(x, 458):
+        return False
+    sleep(.5)
+    current = observe()
+    if options != _discard_options(current, mode):
+        return False
+    if not click(*current.find("确认", area=_CHOICE_CONFIRM).point):
+        return False
+    for _ in range(3):
+        sleep(.6)
+        current = observe()
+        if discard_prompt(current) == title:
+            return click(*current.find("确认", area=(1020, 620, 1350, 725)).point)
+        if current.has("取消", "是否", "确认", area=(300, 220, 1640, 865)):
+            raise Intervention("丢弃祝福的提示与刚才选中的祝福不符，已停止确认。")
+    return True
+
+
+def _card(frame, title, goal):
+    """复用差分宇宙的布局和图鉴图标，依次优先未收录、目标、命途和品质。"""
+    kind = _CHOICES[title]
+    rgb = cards.game_frame(frame.image)
+    options = cards.detect_cards(rgb, kind)
+    columns = _columns(frame, kind)
+    if columns:
+        aligned = []
+        for x in columns:
+            old = next((c for c in options if abs(c.x - x) < 80), None)
+            new = (old and old.new) or frame.match(f"./assets/images/screen/divergent_universe/new_{kind}.png",
+                                                  (x-195, 220, x+195, 880), .9)
+            aligned.append(cards.Card(x, quality=old.quality if old else "", new=bool(new)))
+        options = aligned
+    if not options:
+        return False
+
+    def rank(card):
+        labels = frame.texts((card.x - 212, 210, card.x + 212, 865))
+        new = card.new or any(row.text in ("未收录", "未获得", "未收集", "图鉴未收集") for row in labels)
+        target = goal.get("target") or ""
+        match = any(len(name := row.text.strip("·「」")) >= 3 and name in target for row in labels)
+        path = goal.get("path") or ""
+        aligned = kind == "blessing" and path and any(path in row.text for row in labels)
+        return new, match, bool(aligned)
+
+    # 暗场转入中，布局检测默认返回中央单卡。没有任何卡面证据时不点。
+    if not any(c.new or c.quality or c.recommendation for c in options) and not frame.texts((250, 250, 1670, 850)):
+        return False
+    highest = max(map(rank, options))
+    chosen, _ = cards.choose_card([c for c in options if rank(c) == highest])
+    current = observe()
+    if _blocked(current) or _choice_title(current) != title:
+        return False
+    if columns:
+        if columns != _columns(current, kind):
+            return False
+    elif not cards.selection_matches(rgb, cards.game_frame(current.image), kind, options):
+        return False
+    if click(chosen.x, 458) is False:
+        return False
+    sleep(.4)
+    current = observe()
+    if not _blocked(current) and _choice_title(current) == title:
+        confirm = current.find("确认选择", "确认", "确定", "选择", area=_CHOICE_CONFIRM)
+        if confirm:
+            click(*confirm.point)
+    return True
+
+
+def _event(frame, goal):
+    """右侧选项按命途、任务目标、收益排序，不处理涉及账号资源的选项。"""
+    if any(re.search(r"(认知值|自我认知).{0,5}(提升|提高|增加|上升|降低|减少|下降)\d", row.text)
+           for row in frame.texts(_EVENT_BOX)):
+        # 认知变化仅由 board 根据推荐区间选择，读不到色条时绝不回退到默认第一项。
+        return False
+    costs = [l for l in frame.texts(_EVENT_BOX) if re.match(r"消耗\d+宇宙碎片[，,]", l.text)]
+    if (costs and frame.has("查看已有祝福", area=(1300, 10, 1900, 140))
+            and not frame.has(*(w for w in _PROTECTED if w != "购买"), area=_EVENT_BOX, contains=True)):
+        # 银河好人等事件仅消耗本局碎片。标题和效果分行，选中后仍需复核确认按钮。
+        confirm = frame.find("确认", "确定", area=_EVENT_BOX)
+        if confirm:
+            return click(*confirm.point)
+        gain = [l for l in costs if "获得" in l.text]
+        if gain:
+            return click(*min(gain, key=lambda l: int(re.search(r"\d+", l.text)[0])).point)
+    if frame.has(*_PROTECTED, area=_EVENT_BOX, contains=True):
+        return False
+    # 剧情对白也可能以「开头或提到命途和奖励。出现下箭头时还没到选项页。
+    advance = frame.match("./assets/images/screen/divergent_universe/event_next.png", _EVENT_BOX, .92)
+    if advance:
+        return click(*advance) is not False
+    button = frame.find("确定", "确认", "继续", "下一步", area=_EVENT_BOX)
+    if button:
+        click(*button.point)
+        return True
+    if (frame.has("寰宇蝗灾", area=_TITLE) and frame.has("秘闻", area=(105, 750, 485, 980), contains=True)
+            and frame.has("查看已有祝福", area=(1370, 15, 1880, 140))):
+        # 蝗灾首领后的命途抉择只有图标和叙述。两至四张卡的标题与说明成对出现。
+        # 四选时中间两张与二选的位置重叠。先核对首尾，漏读说明时保留原页复查。
+        lines = frame.texts((1340, 197, 1850, 857))
+        for layout in ((222, 392, 575, 767), (304, 496, 676), (388, 599)):
+            if any(not layout[0]-25 <= row.point[1] <= layout[-1]+90 for row in lines):
+                continue
+            choices = []
+            for y in layout:
+                rows = frame.texts((1340, y-25, 1850, y+90))
+                if len(rows) < 2 or not any(abs(l.point[1]-y) < 25 for l in rows):
+                    break
+                choices.append(min(rows, key=lambda row: row.point[1]))
+            else:
+                return click(*next((l for l in choices if goal.get("path", "") and goal["path"] in l.text),
+                                   choices[0]).point)
+        return False
+    path = goal.get("path") or ""
+    target = goal.get("target") or ""
+
+    def score(label):
+        text = label.text
+        return (bool(path and path in text), len(text) >= 3 and text in target,
+                any(word in text for word in ("获得", "恢复", "强化", "祝福", "奇物")))
+
+    narration = frame.has("模拟宇宙", area=_EVENT_BOX)
+    options = [label for label in frame.texts(_EVENT_BOX)
+               if (label.text.startswith(("【", "[")) or
+                   (not narration and not label.text.startswith(("「", "“")) and any(score(label))))
+               and not any(word in label.text for word in ("失去", "扣除", "消耗", "丢弃", "放弃"))]
+    if options:
+        click(*max(options, key=score).point)
+        return True
+    # 只有事件页面才使用星标/推进箭头模板。离开按钮留到无选项时处理。
+    for icon in ("event_choose", "event_option", "event_leave"):
+        p = frame.match(f"./assets/images/screen/divergent_universe/{icon}.png", _EVENT_BOX, .92)
+        if p:
+            click(*p)
+            return True
+    leave = frame.find("离开", "结束事件", area=_EVENT_BOX)
+    if leave:
+        click(*leave.point)
+        return True
+    return False
+
+
+def _event_x(frame):
+    """复用差分宇宙模型，在本次观察图上定位事件画框，不改全局截图。"""
+    from module.automation import auto
+
+    model = auto._get_yolo_session("./assets/model/divergent.onnx")
+    size = auto._resolve_yolo_input_size(model)
+    tensor, scale = auto._yolo_preprocess(frame.pixels[:, :, ::-1], size)
+    predictions = model.run(None, {model.get_inputs()[0].name: tensor})[0][0]
+    events = auto._yolo_postprocess(predictions, scale, ("door", "event"), ("event",), .25)
+    centers = [round((x1+x2)/2) for _, _, x1, y1, x2, y2 in events
+               if 0 <= x1 < x2 <= 1920 and 90 < (y1+y2)/2 < 880]
+    return min(centers, key=lambda x: abs(x - 960), default=None)
+
+
+def _approach(x):
+    offset = x - 960
+    if abs(offset) > 155:
+        hold("a" if offset < 0 else "d", .2 if abs(offset) < 250 else .4)
+    else:
+        hold("w", .5)
+
+
+def _sidestep(before, after):
+    """前进后两侧场景都没移动，且小地图上有一处远敌时，向敌人所在侧绕开障碍。"""
+    for area in ((345, 240, 600, 740), (1250, 240, 1520, 740)):
+        prev, current = before.crop(area), after.crop(area)
+        if current.std() < 10 or cv2.absdiff(prev, current).mean() > 5:
+            return None
+
+    # 用蓝色视锥和红色标记相对小地图中心的方向判断左右，不依赖地图朝向。
+    r, g, b = after.crop((60, 71, 220, 231)).astype(np.int16).transpose(2, 0, 1)
+    y, x = np.mgrid[-80:80, -80:80]
+    radius2 = x*x + y*y
+    cone = (radius2 > 17**2) & (radius2 < 54**2) & (g-r > 15) & (b-r > 20)
+    enemy = (radius2 > 40**2) & (radius2 < 78**2) & (r > 160) & (r-b > 70) & (r-g > 70)
+    if not (500 <= cone.sum() <= 2500 and 10 <= enemy.sum() <= 60):
+        return None
+    if np.ptp(x[enemy]) > 10 or np.ptp(y[enemy]) > 10:
+        return None
+    dx, dy = x[cone].mean(), y[cone].mean()
+    ex, ey = x[enemy].mean(), y[enemy].mean()
+    length = np.hypot(dx, dy)
+    if length < 15 or dx*ex + dy*ey <= 0:
+        return None
+    offset = (dx*ey - dy*ex) / length
+    if abs(offset) >= 6:
+        return "a" if offset < 0 else "d"
+    return None
+
+
+def _search_exit(frame, goal, marker=None):
+    """可能已走过装置或被坡道边缘挡住。两侧背景都静止时才退回一步，下一帧重新找目标。"""
+    swarm_room = frame.has("事件·虫群", "战斗·虫群", area=(0, 0, 460, 70))
+    # 事件结束后可能正对橙金色屏障，沿屏障横移找不到身后的出口。
+    if marker is None and "exit_scan" not in goal and frame.has("事件", area=(0, 0, 460, 70)):
+        r, g, b = cv2.split(frame.crop((300, 135, 1610, 625)).astype(np.int16))
+        gold = (r > 212) & (g > 126) & (r - b > 82) & (g - b > 28)
+        if gold.sum() > 25000 and gold.sum(axis=1).max() > 680:
+            goal["exit_scan"] = 1
+            goal.pop("exit_side", None)
+            goal.pop("exit_view", None)
+            return turn_left()
+    # 战斗区或虫群事件的弯道尽头，装置可能完全在侧面。分段转向，每次都先复查画面。
+    if "exit_scan" in goal and marker is None:
+        step = goal["exit_scan"]
+        if step >= (22 if swarm_room else 14):
+            raise Intervention("转向后仍未找到出口，请走到觐见装置旁再继续。")
+        # 虫群房间的楼梯旁有盲角。回到路口后再向左找装置，每一小步都复查交互提示。
+        if 14 <= step < 17:
+            if not hold("w", (.65, .65, .55)[step-14]):
+                raise Intervention("未能返回虫群区域的路口，已停止寻找出口。")
+            goal["exit_scan"] += 1
+            return True
+        if not turn_left():
+            raise Intervention("转向未执行，已停止寻找出口。")
+        goal["exit_scan"] += 1
+        return True
+    goal.pop("exit_scan", None)
+    side = goal.pop("exit_side", None)
+    if side and marker is None:
+        return hold(side, .85)
+    detour = goal.pop("exit_detour", None)
+    if detour and marker is not None:
+        goal["exit_bypass"] = True
+        return hold(detour, 1.05)
+    if goal.pop("exit_bypass", False):
+        return hold("w", .9)
+    if marker is not None:
+        # 桌椅前的微小左右移动会改变背景，但装置仍在同一位置。
+        samples = goal.setdefault("exit_samples", [])
+        samples.append(marker)
+        del samples[:-5]
+        if len(samples) == 5 and max(samples) - min(samples) < 145:
+            attempts = goal.get("exit_retries", 0)
+            if attempts >= 2:
+                raise Intervention("多次绕行后仍未接近觐见装置，请手动走到装置旁。")
+            goal.pop("exit_samples")
+            goal.pop("exit_view", None)
+            goal["exit_retries"] = attempts + 1
+            goal["exit_detour"] = "a" if (marker < 960) != bool(attempts) else "d"
+            return hold("s", .45)
+    else:
+        goal.pop("exit_samples", None)
+    if marker is not None and abs(marker - 960) > 155:
+        # 靠柜台一侧横移会被挡住。目标没有靠近中心时，先向前走出柜台的范围。
+        previous = goal.get("exit_offset")
+        goal["exit_offset"] = marker
+        if previous is None or abs(marker - previous) > 22:
+            goal.pop("exit_view", None)
+            _approach(marker)
+            return True
+    goal.pop("exit_offset", None)
+    sides = tuple(cv2.resize(frame.crop((x, 345, x+250, 710)), (48, 48)) for x in (335, 1240))
+    prev = goal.get("exit_view")
+    goal["exit_view"] = sides
+    if prev and all(b.std() > 8 and cv2.absdiff(a, b).mean() < 6 for a, b in zip(prev, sides)):
+        attempts = goal.get("exit_retries", 0)
+        backstep = swarm_room or frame.has("首领", "首领·虫群", "虫群·首领", "休整", area=(0, 0, 460, 70))
+        if marker is None and (backstep or frame.has("战斗", area=(0, 0, 460, 70))):
+            goal.pop("exit_view")
+            if backstep:
+                # 贴墙转向时镜头会被角色遮住。先退回房间，下一帧优先核对交互和装置。
+                if not hold("s", .85):
+                    raise Intervention("未能从墙边退回，请手动走到区域出口旁。")
+                goal["exit_scan"] = 0
+                return True
+            goal["exit_scan"] = 1
+            return turn_left()
+        if attempts >= 2:
+            raise Intervention("区域出口受阻，请走到觐见装置旁再继续。")
+        goal.pop("exit_view")
+        goal["exit_retries"] = attempts + 1
+        if marker is not None:
+            # 装置在视野中央但前进受阻，先横向绕开桌椅，再向前走出障碍范围。
+            goal["exit_bypass"] = True
+            return hold("a" if (marker < 960) != bool(attempts) else "d", .85)
+        goal["exit_side"] = "d" if attempts == 0 else "a"
+        return hold("s", .85)
+    return hold("w", .5 if marker is not None else .65)
+
+
+def _field(frame, kind, goal):
+    if kind != "冒险":
+        goal.pop("approach_adventure", None)
+    interact = _hotkey("hotkey_interact", "f")
+    prompt = (frame.interaction_ready or frame.has(interact.upper(), area=_KEYCAP)
+              or frame.match(f"./assets/images/share/base/key_prompts/{interact}.png", _KEYCAP, .88))
+    if prompt:
+        for name in ("exit_view", "exit_retries", "exit_side", "exit_bypass", "exit_scan", "exit_offset",
+                     "exit_samples", "exit_detour", "edge_step", "scenery", "bypass"):
+            goal.pop(name, None)
+        if frame.has("冒险", area=_PROMPT, contains=True):
+            raise Intervention("当前交互会通往冒险区，已停止交互，请选择其他出口。")
+        if kind == "冒险" and frame.has("开始挑战", area=_PROMPT):
+            raise Intervention("冒险区需要手动完成限时挑战。请领取宝箱并走到觐见装置旁，再运行原任务。")
+        if kind in ("交易", "休整") and frame.has("螺丝咕姆", "黑塔", "斯蒂芬", "复活装置", "下载装置", area=_PROMPT):
+            device = frame.find("觐见装置", "勤见装置", area=(30, 115, 1660, 495))
+            if device:
+                x = device.point[0]
+                if not 580 <= x <= 1340:
+                    return hold("a" if x < 580 else "d", .55)
+                return hold("w", .55)
+        # 按键只能触发当前高亮项。多个选项同时在场时不要对着沉浸奖励等装置按键。
+        if frame.has(*_PROTECTED, "沉浸奖励", "紧锁", "黑塔", area=_PROMPT, contains=True):
+            return False
+        choices = [row for row in frame.texts(_PROMPT)
+                   if row.text in _INTERACTIONS or _FIELD.fullmatch(row.text)
+                   or (kind == "命途狭间" and row.text in ("觐见", "离开"))]
+        if len(choices) != 1:
+            return False
+        key(interact)
+        return True
+    if _locked(frame):
+        goal.pop("exit_scan", None)
+        # 锁定发生在普攻射程外。每次靠近一小段再复查，避免表演攻击动画却没有缩短距离。
+        if hold("w", .65) is False:
+            return False
+        near = observe()
+        if not _blocked(near) and not near.battle and _locked(near):
+            direction = _sidestep(frame, near)
+            if direction:
+                return hold(direction, .65) is not False
+            # 近敌在坡道侧后方时，前进和普攻都可能无法触发战斗。
+            # 连续两次未移动才尝试侧移，下一帧必须重新识别锁定。
+            sides = tuple(cv2.resize(near.crop((x, 380, x+245, 730)), (50, 38)) for x in (320, 1210))
+            last = goal.get("enemy_view")
+            goal["enemy_view"] = sides
+            if last and all(b.std() > 8 and cv2.absdiff(a, b).mean() < 7 for a, b in zip(last, sides)):
+                n = goal.get("enemy_retries", 0)
+                if n >= 3:
+                    raise Intervention("已锁定敌人，但多次调整站位仍未进入战斗。请手动接近敌人。")
+                goal.pop("enemy_view")
+                goal["enemy_retries"] = n + 1
+                return hold(("d", "a", "s")[n], (.9, 1.4, .8)[n])
+            attack()
+        return True
+    goal.pop("enemy_view", None)
+    goal.pop("enemy_retries", None)
+    if kind in ("事件", "遭遇", "奖励", "自我认知"):
+        center = _event_x(frame)
+        if center is not None:
+            goal.pop("exit_scan", None)
+            goal.pop("exit_view", None)
+            goal.pop("exit_side", None)
+            # 前方有木箱或围栏时角色持续跑步，但画框的相对大小和位置不会变化。
+            # 用两侧场景做差，横移绕开后先走过障碍，再重新对准事件。
+            scenery = np.hstack([frame.crop((x, 335, x+245, 675)) for x in (412, 1195)])
+            sample = cv2.resize(scenery, (52, 36))
+            last = goal.get("scenery")
+            goal["scenery"] = sample
+            if goal.pop("bypass", False):
+                return hold("w", .95)
+            if last is not None and sample.std() > 12 and cv2.absdiff(last, sample).mean() < 4:
+                goal.pop("scenery")
+                goal["bypass"] = True
+                return hold("d" if center < 960 else "a", .75)
+            _approach(center)
+            return True
+    # 通关后区域标题仍然显示“战斗”。优先走向已出现的装置，避免继续普攻空场。
+    markers = [label.point[0] for label in frame.texts((0, 115, 1660, 850))
+               if label.text in _INTERACTIONS[1:]
+               and not (1020 <= label.point[0] < 1660 and 525 <= label.point[1] < 750)]
+    if markers:
+        return _search_exit(frame, goal, min(markers, key=lambda x: abs(x - 960)))
+    # 首领战后传送装置可能在画面最左侧，只能看到名称末尾。只横移找全名，不直接交互。
+    if (kind == "首领" and frame.has("装置", area=(0, 145, 42, 475))
+            and not goal.get("edge_step")):
+        goal["edge_step"] = True
+        return hold("a", .55)
+    portals = ui.portal_targets(frame, stop_on_match=True)
+    if portals:
+        _approach(portals[0].point[0])
+        return True
+    if kind == "命途狭间":
+        # 没有普通棋盘和路标，靠近前方黑金色菱形光点，接近后由交互提示接管。
+        # 交互过的菱形会变成长约 200~400 像素的亮色传送门。
+        glow = frame.crop((50, 105, 1570, 590))
+        mask = cv2.dilate((glow.min(axis=2) > 160).astype(np.uint8), np.ones((11, 11), np.uint8))
+        gates = [x+50+w//2 for x, y, w, h, area in cv2.connectedComponentsWithStats(mask)[2][1:]
+                 if h > 165 and w > 55 and 1.35 < h/w < 3.6 and area > 3500 and abs(x+50+w//2-960)>100]
+        if len(gates) == 1:
+            return hold("a" if gates[0] < 960 else "d", .65)
+        band = frame.crop((65, 295, 1580, 395))
+        bright = (band.min(axis=2) > 175).astype(np.uint8)
+        shapes = cv2.connectedComponentsWithStats(cv2.dilate(bright, np.ones((3, 3), np.uint8)))[2][1:]
+        xs = [65+x+w//2 for x, y, w, h, area in shapes
+              if 11 <= w <= 65 and 5 <= h <= 35 and 80 <= area <= 1100 and 20 < y+h//2 < 80]
+        if len(xs) == 1 and abs(xs[0]-960) > 150:
+            return hold("a" if xs[0] < 960 else "d", min(1.4, abs(xs[0]-960)/430))
+        return hold("w", .65)
+    if kind in ("战斗", "精英", "首领", "虫群", "自我认知", "事件", "奖励", "遭遇", "休整", "交易", "空白"):
+        # 只迈一小步。下轮必须重新识别标题、敌人锁定和交互键。
+        return _search_exit(frame, goal)
+    if kind == "冒险" and goal.get("approach_adventure", 0) < 15:
+        goal["approach_adventure"] = goal.get("approach_adventure", 0) + 1
+        return hold("w", .65)
+    return False
+
+
+def _locked(frame):
+    return frame.target_locked or any(re.match(r"等级\d+", row.text) for row in frame.texts((620, 20, 1300, 105)))
+
+
+def step(frame: ui.Frame, mode: str, goal: dict) -> bool:
+    """每次只处理一个已确认页面。返回值表示已处理，胜负和领奖必须由外层复核。"""
+    if mode not in ("黄金与机械", "寰宇蝗灾") or _blocked(frame):
+        return False
+    close = frame.find("点击空白处继续", area=(550, 730, 1370, 1080))
+    if close:
+        click(*close.point)
+        return True
+    result = frame.find("返回主界面", area=(450, 880, 1500, 1050))
+    if result:
+        click(*result.point)
+        return True
+    if frame.has("战斗失败", "挑战失败", "全队已倒下", "探索成功", "探索失败", area=(420, 40, 1500, 650)):
+        leave = frame.find("退出关卡", "返回", "结束探索", "终止战斗并结算", area=(400, 820, 1900, 1060))
+        if leave:
+            click(*leave.point)
+            return True
+        return False
+    if frame.has("开拓", area=_CENTER_TITLE, contains=True) and frame.has("模拟宇宙", mode, area=_TITLE):
+        return _opening(frame, goal)
+    if frame.has("丢弃祝福", area=_TITLE):
+        return _discard(frame, mode, goal)
+    title = _choice_title(frame)
+    if title:
+        return _card(frame, title, goal)
+    if frame.battle:
+        # 仅在两帧均确认自动战斗关闭时才切换，避免在加载和退场时误按。
+        disabled = "./assets/images/share/base/not_auto.png"
+        area = (0, 900, 160, 1040)
+        if frame.match(disabled, area, .9):
+            check = observe()
+            if check.battle and not _blocked(check) and check.match(disabled, area, .9):
+                key(_hotkey("hotkey_auto_battle", "v"))
+        return True
+    # 扩展玩法的常驻 HUD 左上角只有“战斗”或“事件”，全屏和局部 OCR 可能各读到一次。
+    if frame.has("状态效果", area=(1610, 150, 1910, 315), contains=True):
+        title = frame.find("自我认知", "战斗", "精英", "首领", "事件", "遭遇", "奖励", "休整", "交易",
+                           "事件·异常", "事件·虫群", "战斗·虫群", "事件异常",
+                           "空白", "冒险", "虫群", "首领·虫群", "虫群·首领", "命途狭间", area=(0, 0, 460, 70))
+        if title:
+            return _field(frame, "事件" if title.text.startswith("事件") else title.text.split("·")[0], goal)
+    if frame.has("事件", area=_TITLE):
+        return _event(frame, goal)
+    header = "".join(l.text for l in sorted(frame.texts((0, 10, 710, 85)), key=lambda l: l.point[0]))
+    room = _FIELD.search(header)
+    return _field(frame, room[1], goal) if room else False

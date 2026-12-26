@@ -1,0 +1,518 @@
+"""用游戏的 OCR 布局回放奖励判读，测试不连接游戏。"""
+
+from PIL import Image, ImageDraw
+import pytest
+
+from tasks.weekly.unknowable_ui import Frame, Label
+from tools.expansion import rewards
+from tools.expansion.goals import CHAPTERS, DICE, GOLD, GROUPS, Ledger, SECTIONS, SWARM, SWARM_PATHS
+
+
+def page(*rows, mode=GOLD):
+    return Frame(Image.new("RGB", (1920, 1080)), (Label(t, (x, y)) for t, x, y in ((mode, 153, 52), *rows)))
+
+
+def overview(*rows):
+    return page(("奖励一览", 153, 79), ("测试", 714, 144), ("难题", 1206, 144), *rows)
+
+
+def _gold_home(*rows):
+    return page(("开始探索", 958, 812), ("自定义拼装", 603, 512), *rows)
+
+
+def _gold_inputs(monkeypatch, *frames):
+    inputs = []
+    frames = iter(frames)
+    monkeypatch.setattr(rewards, "observe", lambda: next(frames))
+    monkeypatch.setattr(rewards, "click", lambda *p: inputs.append(p))
+    monkeypatch.setattr(rewards, "key", lambda k: inputs.append(k))
+    monkeypatch.setattr(rewards, "sleep", lambda _: None)
+    monkeypatch.setattr(rewards, "drag", lambda *_: pytest.fail("没有可滚动的奖励列表"))
+    return inputs
+
+
+@pytest.mark.parametrize("stale,clicks", [(0, 1), (1, 1), (2, 2)])
+def test_reward_transition_waits_then_retries_and_combines_sidebar(tmp_path, monkeypatch, stale, clicks):
+    home = _gold_home(("玩法奖励", 128, 994))
+    # 首帧只识别到信标组，第二帧缺少信标组。四组累计 1+2+0+1。
+    first = overview(("信标·自定义骰", 153, 236), ("1/3", 94, 270))
+    rest = overview(("区域·自定义骰", 153, 339), ("2/3", 94, 373),
+                    ("知识·自定义骰", 153, 442), ("0/3", 94, 476),
+                    ("异质·自定义骰", 153, 545), ("1/3", 94, 579))
+    challenge = overview(("初级难题", 122, 236), ("0/12", 99, 270), ("未解锁", 1764, 326))
+    inputs = _gold_inputs(monkeypatch, *([home]*stale), first, *([rest]*4), challenge, challenge, home)
+    ledger = Ledger(tmp_path, "123456789", GOLD)
+    assert rewards.audit(home, GOLD, ledger) is home
+    assert inputs.count((128, 994)) == clicks
+    assert inputs[-1] == "esc"
+    assert ledger.data["counts"]["测试"] == [4, 12, False]
+    assert not ledger._claimed("测试")
+
+
+def test_incomplete_sidebar_cannot_reuse_another_audits_counts(tmp_path):
+    ledger = Ledger(tmp_path, "123456789", GOLD)
+    first = overview(("信标·自定义骰", 153, 236), ("1/3", 94, 270))
+    rest = overview(("区域·自定义骰", 153, 339), ("2/3", 94, 373),
+                    ("知识·自定义骰", 153, 442), ("0/3", 94, 476),
+                    ("异质·自定义骰", 153, 545), ("1/3", 94, 579))
+    with ledger.collect_test_groups():
+        ledger.observe(first)
+    with ledger.collect_test_groups():
+        ledger.observe(rest)
+    assert "测试" not in ledger.data["counts"]
+    assert not set(GROUPS).intersection(ledger.data["counts"])
+
+
+@pytest.mark.parametrize("labels,clicks", [
+    ([], 0), ([("玩法奖励", 128, 994), ("未解锁", 136, 941)], 0), ([("玩法奖励", 128, 994)], 2),
+])
+def test_missing_locked_or_unresponsive_reward_entry_allows_exploration(tmp_path, monkeypatch, labels, clicks):
+    home = _gold_home(*labels)
+    inputs = _gold_inputs(monkeypatch, *([home]*4))
+    ledger = Ledger(tmp_path, "123456789", GOLD)
+    assert rewards.audit(home, GOLD, ledger) is home
+    assert inputs == [(128, 994)] * clicks
+    assert "测试" not in ledger.data["counts"]
+    assert not ledger.complete()
+
+
+def test_retry_uses_current_entry_and_refuses_changed_uid(tmp_path, monkeypatch):
+    home = _gold_home(("玩法奖励", 128, 994))
+    foreign = _gold_home(("玩法奖励", 128, 994), ("UID:987654321", 98, 1053))
+    inputs = _gold_inputs(monkeypatch, home, foreign)
+    with pytest.raises(rewards.Intervention, match="UID"):
+        rewards.audit(home, GOLD, Ledger(tmp_path, "123456789", GOLD))
+    assert inputs == [(128, 994)]
+
+
+def test_dice_counts_and_checked_row(tmp_path):
+    sidebar = [(group + "·自定义般", 153, 236 + 103*i) for i, group in enumerate(GROUPS)]
+    sidebar.extend([(f"{int(i == 0)}/3", 94, 270 + 103*i) for i in range(4)])
+    frame = overview(*sidebar, ("命途测试", 124, 648), ("0/9", 94, 682),
+                     ("使用自定义般【行者共生】通关「模拟宇宙：黄金与机械」", 799, 267), ("0/1", 1762, 268),
+                     ("使用自定义骰【扑满推演】通关「模拟宇宙：黄金与机械」", 798, 535))
+    draw = ImageDraw.Draw(frame.image)
+    draw.rectangle((1700, 490, 1830, 574), fill="gray")
+    draw.ellipse((1743, 514, 1785, 556), outline="black", width=2)
+    draw.line(((1752, 533), (1762, 543), (1785, 523)), fill="black", width=4)
+    ledger = Ledger(tmp_path, "123456789", GOLD)
+    ledger.observe(frame)
+    assert ledger.goal()["die"] == "行者共生"
+    assert "测试 1/12" in ledger.summary()
+    assert "命途测试 0/9" in ledger.summary()
+    assert ledger.data["tests"]["扑满推演"] == 0
+    ledger.observe(overview(("初级难题", 122, 236), ("0/12", 99, 270), ("进阶难题", 123, 340), ("0/13", 99, 373),
+                            ("在折磨难度，难题等级大于等于1时通关", 704, 323), ("未解锁", 1764, 326)))
+    assert "进阶难题 0/13" in ledger.summary()
+    assert "初级难题 0/12" in ledger.summary()
+    assert not ledger.complete()
+
+
+def test_partial_progress_and_different_accounts(tmp_path):
+    ledger = Ledger(tmp_path, "123456789", GOLD)
+    ledger.observe(page(("解锁进度", 1373, 637), ("4/28", 1503, 651), ("自定义拼装", 603, 512)))
+    ledger.observe(page(("UID:987654321", 98, 1053), ("秘闻28/28已领取", 870, 353)))
+    ledger.observe(page(("秘闻28/28已领取", 870, 353), mode=SWARM))
+    ledger.observe(page(("秘闻1/1已领取", 870, 353)))
+    ledger.finish_run(True)
+    assert "秘闻 4/28" in Ledger(tmp_path, "123456789", GOLD).summary()
+    assert "秘闻未核实" in Ledger(tmp_path, "987654321", GOLD).summary()
+    assert "已尝试 0 局" in Ledger(tmp_path, "123456789", SWARM).summary()
+    assert ledger.file.is_file()
+    assert Ledger(tmp_path, "../x", GOLD).file is None
+
+
+def test_counts_alone_cannot_confirm_receipt(tmp_path):
+    ledger = Ledger(tmp_path, "123456789", GOLD)
+    for kind, count in zip(SECTIONS[GOLD], (5, 28, 12, 9, 12, 13, 100, 200, 100, 150), strict=True):
+        ledger.observe(page(("图鉴", 150, 83), (f"{kind}{count}/{count}", 500, 240)))
+    assert not ledger.complete()
+    assert "待核对领奖" in ledger.summary()
+
+
+def test_all_explicit_claims_require_same_account(tmp_path):
+    ledger = Ledger(tmp_path, "123456789", GOLD)
+    for kind, count in zip(SECTIONS[GOLD], (5, 28, 12, 9, 12, 13, 100, 200, 100, 150), strict=True):
+        ledger.observe(page(("图鉴", 150, 83), (f"{kind}{count}/{count}已领取", 500, 240)))
+    assert Ledger(tmp_path, "123456789", GOLD).complete()
+    assert not Ledger(tmp_path, "987654321", GOLD).complete()
+    ledger.observe(page(("图鉴", 150, 83), ("事件图鉴149/150", 500, 240)))
+    assert not ledger.complete()
+
+
+def test_last_challenge_cannot_prove_earlier_claims(tmp_path):
+    ledger = Ledger(tmp_path, "123456789", GOLD)
+    for i in range(12, 0, -1):
+        ledger.observe(overview(("初级难题", 122, 236), ("12/12", 99, 270),
+                                (f"在折磨难度，难题等级大于等于{i}时通关", 703, 592), ("已领取", 1764, 594)))
+        assert ledger._claimed("初级难题") is (i == 1)
+
+
+def test_first_clear_requires_five_separate_receipts(tmp_path):
+    ledger = Ledger(tmp_path, "123456789", GOLD)
+
+    def inspect(difficulty, status):
+        ledger.observe(page(("下载初始角色", 1541, 950), ("首次通关奖励", 1272, 368),
+                            (f"难度{difficulty}", 1522, 132), (status, 1272, 406)))
+
+    inspect("Ⅴ", "已通关")
+    assert ledger.data["cleared"] == 5
+    assert "首通 1/5" in ledger.summary()
+    assert not ledger._claimed("首通")
+    for number in ("Ⅴ", "Ⅴ", "Ⅰ", "Ⅱ", "Ⅲ"):
+        inspect(number, "已领取")
+        assert not ledger._claimed("首通")
+    inspect("Ⅳ", "已领取")
+    assert Ledger(tmp_path, "123456789", GOLD)._claimed("首通")
+
+
+def test_repeat_progress_does_not_erase_or_invent_claims(tmp_path):
+    ledger = Ledger(tmp_path, "123456789", GOLD)
+    ledger.observe(overview(("命途测试9/9已领取", 611, 252)))
+    ledger.observe(overview(("命途测试", 124, 648), ("9/9", 94, 682)))
+    assert ledger._claimed("命途测试")
+    ledger.observe(overview(("命途测试", 124, 648), ("9/9", 94, 682),
+                            ("使用「巡猎」命途通关「模拟宇宙：黄金与机械」（第五难度及以上）", 935, 332),
+                            ("0/1", 1764, 333)))
+    assert not ledger._claimed("命途测试")
+
+
+def test_simulated_universe_catalog_ignores_unrelated_pages_and_rows(tmp_path):
+    ledger = Ledger(tmp_path, "123456789", GOLD)
+    labels = (("图鉴", 153, 79), ("事件图鉴", 400, 320), ("125/125", 560, 324), ("已领取", 860, 320))
+    for mode in ("其他玩法", SWARM, "差分宇宙", "不可知域"):
+        ledger.observe(page(*labels, mode=mode))
+    ledger.observe(page(("骰面图鉴", 150, 75), ("事件图鉴125/125已领取", 622, 346)))
+    ledger.observe(page(("图鉴", 150, 75), ("事件图鉴125/1254已领取", 622, 346)))
+    ledger.observe(page(("图鉴", 150, 75), ("事件图鉴1/1已领取", 622, 346)))
+    assert "事件图鉴未核实" in ledger.summary()
+    ledger.observe(page(*labels, mode="模拟宇宙"))
+    assert ledger._claimed("事件图鉴")
+    ledger.observe(page(("图鉴", 153, 79), ("事件图鉴125/125", 617, 348)))
+    assert ledger._claimed("事件图鉴")
+    ledger.observe(page(("图鉴", 153, 79), ("事件图鉴125/125待领取", 617, 348)))
+    assert not ledger._claimed("事件图鉴")
+
+
+def test_shared_catalog_returns_to_universe_and_verifies_claim(tmp_path, monkeypatch):
+    ledger = Ledger(tmp_path, "123456789", SWARM)
+    home = page(("图鉴", 600, 360), ("技能树", 750, 558), mode="模拟宇宙")
+    catalog = page(("图鉴", 153, 79), ("奇物", 413, 340), mode="模拟宇宙")
+    pending = page(("奇物图鉴", 153, 79), ("奇物图鉴80/80", 698, 233), ("一键领取", 1644, 993), mode="模拟宇宙")
+    received = page(("奇物图鉴", 153, 79), ("奇物图鉴80/80已领取", 698, 233), mode="模拟宇宙")
+    frames = iter((catalog, pending, pending, received, catalog, home))
+    inputs = []
+    monkeypatch.setattr(rewards, "observe", lambda: next(frames))
+    monkeypatch.setattr(rewards, "click", lambda *p: inputs.append(p))
+    monkeypatch.setattr(rewards, "key", lambda k: inputs.append(k))
+    monkeypatch.setattr(rewards, "sleep", lambda _: None)
+    assert rewards.audit_catalog(home, ledger) is home
+    assert inputs == [(600, 360), (413, 340), (1644, 993), "esc", "esc"]
+    assert ledger._claimed("奇物图鉴")
+    assert not ledger.complete()
+
+
+def test_advanced_needs_all_dice_and_three_paths(tmp_path):
+    ledger = Ledger(tmp_path, "123456789", GOLD)
+    for task in (*(f"使用自定义骰【{die}】" for die in DICE), "使用3个不同命途"):
+        assert not ledger._claimed("进阶难题")
+        ledger.observe(overview(("进阶难题", 123, 340), ("13/13", 99, 373),
+                                (f"{task}在折磨难度，难题等级大于等于10时通关", 891, 593), ("已领取", 1764, 594)))
+    assert ledger._claimed("进阶难题")
+    assert not ledger._claimed("初级难题")
+    assert not ledger._claimed("测试")
+
+
+def test_wrong_uid_stops_initial_and_followup_clicks(tmp_path, monkeypatch):
+    ledger = Ledger(tmp_path, "123456789", GOLD)
+    claims = (("命途测试", 124, 648), ("领取", 1763, 402))
+    foreign = overview(*claims, ("UID:987654321", 98, 1053))
+    monkeypatch.setattr(rewards, "click", lambda *_: pytest.fail("已切换账号仍在点击"))
+    monkeypatch.setattr(rewards, "key", lambda *_: pytest.fail("已切换账号仍在按键"))
+    monkeypatch.setattr(rewards, "observe", lambda: foreign)
+    monkeypatch.setattr(rewards, "sleep", lambda _: None)
+    for frame in (foreign, overview(*claims)):
+        with pytest.raises(rewards.Intervention, match="UID"):
+            rewards.audit(frame, GOLD, ledger)
+    with pytest.raises(rewards.Intervention, match="UID"):
+        rewards._arrive(GOLD, ledger, ())
+
+
+@pytest.mark.parametrize("mode", [GOLD, SWARM])
+def test_rotation_never_marks_all_claimed(tmp_path, mode):
+    ledger = Ledger(tmp_path, "123456789", mode)
+    ledger.finish_run(False)
+    goals = []
+    for _ in range(38):
+        plans = ledger.goal()
+        assert 1 <= plans["difficulty"] <= 5
+        assert 0 <= plans["challenge"] <= 12
+        goals.append(plans)
+        ledger.finish_run(True)
+    if mode == GOLD:
+        assert set(g["die"] for g in goals) == set(DICE)
+        assert any(g["challenge"] == 12 for g in goals)
+    else:
+        assert len({g["path"] for g in goals if g["difficulty"] == 5}) >= 3
+    assert not ledger.complete()
+
+
+def test_swarm_defers_adventure_without_marking_complete(tmp_path):
+    ledger = Ledger(tmp_path, "123456789", SWARM)
+    ledger.data["nodes"] = {"黑网大探险烁金风潮": "进行中", "另一个任务": "进行中", "生物学大爆炸": "进行中"}
+    ledger.data["node_details"] = {"另一个任务": "前往冒险区域"}
+    ledger.data["trail"] = "进入冒险区域并完成挑战"
+    assert "生物学大爆炸" in ledger.goal()["target"]
+    ledger.data["nodes"]["生物学大爆炸"] = "已完成"
+    assert "冒险" not in ledger.goal()["target"]
+    assert ledger.data["nodes"]["黑网大探险烁金风潮"] == "进行中"
+    assert not ledger.complete()
+
+
+def test_swarm_open_trial_takes_precedence(tmp_path):
+    ledger = Ledger(tmp_path, "123456789", SWARM)
+    ledger.observe(page(("行者之道", 142, 76), ("在难度Ⅳ或以上进入空白区域", 1170, 340),
+                        ("0/3", 1710, 340), mode=SWARM))
+    assert ledger.goal()["path"] == "虚无"
+    assert ledger.goal()["difficulty"] == 4
+    assert "空白" in ledger.goal()["target"]
+
+
+def _tree(*rows):
+    return page(("勤见行迹", 156, 80), ("行者之道", 170, 273),
+                ("点亮「行者之道」，将自动提升「觐见行迹」点数", 961, 220), *rows, mode=SWARM)
+
+
+def _chapters(*rows):
+    return Frame(Image.new("RGB", (1920, 1080)), (Label(t, (x, y)) for t, x, y in
+                (("章节收集奖励", 544, 286), *rows)))
+
+
+def test_swarm_trail_multicolumn_and_node_selection(tmp_path, monkeypatch):
+    frame = _tree(("克里珀信仰虚构危机", 958, 350), ("已完成", 958, 392),
+                  ("生物学大爆炸", 784, 565), ("银河最高消费记录", 1135, 566),
+                  ("进行中", 784, 607), ("进行中", 1136, 608), ("???", 954, 772))
+    ledger = Ledger(tmp_path, "123456789", SWARM)
+    ledger.observe(frame)
+    assert ledger.goal()["path"] == "毁灭"
+    assert "强化祝福" in ledger.goal()["target"] and "战斗" in ledger.goal()["target"]
+    inputs = []
+    monkeypatch.setattr(rewards, "click", lambda *p: inputs.append(p))
+    monkeypatch.setattr(rewards, "observe", lambda: frame)
+    monkeypatch.setattr(rewards, "sleep", lambda _: None)
+    rewards._trail(frame, ledger)
+    assert inputs == [(784, 435), (1135, 436)]
+    ledger.observe(_tree(("生物学大爆炸", 784, 565), ("已完成", 784, 607),
+                         ("银河最高消费记录", 1135, 566), ("已完成", 1136, 608),
+                         ("交易所的守望者", 1093, 772), ("进行中", 1093, 814)))
+    assert ledger.goal()["path"] == "记忆"
+    assert ledger.goal()["difficulty"] == 2
+    assert not ledger._claimed("行者之道")
+
+
+def test_swarm_chapter_popup_has_no_mode_heading(tmp_path, monkeypatch):
+    frame = _chapters(("收集全部章节", 487, 387), ("1/13", 1405, 388),
+                      ("收集章节「存护I」", 518, 494), ("前往", 1418, 496),
+                      ("收集章节「记忆I」", 518, 603), ("前往", 1418, 604))
+    assert rewards._page(frame, SWARM) == "章节收集奖励"
+    assert not rewards._page(frame, GOLD)
+    ledger = Ledger(tmp_path, "123456789", SWARM)
+    ledger.observe(frame)
+    assert "章节 1/13" in ledger.summary()
+    monkeypatch.setattr(rewards, "click", lambda *_: pytest.fail("不应点击前往"))
+    assert rewards._claim(frame, SWARM, ledger) is frame
+    assert not ledger._claimed("章节")
+
+
+def test_swarm_node_detail_overrides_requirement_and_checks_claim(tmp_path, monkeypatch):
+    ledger = Ledger(tmp_path, "123456789", SWARM)
+    tree = _tree(("路易斯·弗莱明的皮靴", 784, 565), ("进行中", 784, 607))
+    ledger.observe(tree)
+    header = (("行者之道", 1234, 59), ("路易斯·弗莱明的皮靴", 1496, 217),
+              ("践行方式", 1258, 288), ("累计2次在【交易】区域购买3个及以上商品（第三难", 1481, 336),
+              ("度及以上）", 1266, 370), ("激活奖励", 1257, 684))
+    detail = page(*header, mode=SWARM)
+    assert rewards._page(detail, SWARM) == "节点详情"
+    ledger.observe(detail)
+    assert "交易" in ledger.goal()["target"]
+    assert ledger.goal()["difficulty"] == 3
+    assert ledger.goal()["path"] == "记忆"
+
+
+def test_swarm_chapter_receipts_include_total_reward(tmp_path):
+    ledger = Ledger(tmp_path, "123456789", SWARM)
+    assert len(CHAPTERS) == 13
+    for name in CHAPTERS:
+        ledger.observe(_chapters(("收集全部章节", 487, 387), ("13/13", 1405, 388),
+                                 (f"收集章节「{name}」", 518, 494), ("已领取", 1418, 496)))
+        assert not ledger._claimed("章节")
+    ledger.observe(_chapters(("收集全部章节", 487, 387), ("已领取", 1405, 388)))
+    assert Ledger(tmp_path, "123456789", SWARM)._claimed("章节")
+    ledger.observe(_chapters(("收集章节「存护Ⅰ」", 518, 494), ("领取", 1418, 496)))
+    assert not ledger._claimed("章节")
+
+
+def test_chapter_light_checkmark_does_not_cover_other_rows(tmp_path):
+    frame = _chapters(("收集章节「序」", 494, 696), ("收集章节「记忆Ⅰ」", 518, 804))
+    draw = ImageDraw.Draw(frame.image)
+    draw.ellipse((1384, 675, 1426, 717), outline="gray", width=2)
+    draw.line(((1393, 694), (1403, 704), (1426, 684)), fill="gray", width=4)
+    ledger = Ledger(tmp_path, "123456789", SWARM)
+    ledger.observe(frame)
+    assert ledger.data["chapters"] == {"序": 0}
+    assert not ledger._claimed("章节")
+
+
+def test_completed_node_red_dot_rechecked_after_opening_animation(tmp_path, monkeypatch):
+    def tree(y):
+        frame = _tree(("银河最高消费记录", 1133, y), ("已完成", 1133, y+41))
+        ImageDraw.Draw(frame.image).ellipse((1172, y-51, 1194, y-29), fill="red")
+        return frame
+    stable = tree(536)
+    inputs = []
+    monkeypatch.setattr(rewards, "observe", lambda: stable)
+    monkeypatch.setattr(rewards, "sleep", lambda _: None)
+    monkeypatch.setattr(rewards, "click", lambda *xy: inputs.append(xy))
+    rewards._trail(tree(566), Ledger(tmp_path, "123456789", SWARM))
+    assert inputs == [(1133, 406)]
+
+
+@pytest.mark.parametrize("second", ["一致", "无红点", "换节点"])
+def test_swarm_extra_gift_requires_same_node_and_icon(tmp_path, monkeypatch, second):
+    def detail(name, notified):
+        frame = page(("行者之道", 1258, 68), (name, 1550, 195), ("践行方式", 1281, 253),
+                     ("累计完成6个【战斗】区域", 1378, 289), ("激活奖励", 1280, 714), ("额外奖励", 1319, 906),
+                     mode=SWARM)
+        draw = ImageDraw.Draw(frame.image)
+        draw.ellipse((1795, 955, 1853, 1013), fill="gold")
+        draw.rectangle((1815, 975, 1833, 993), fill="black")
+        if notified:
+            draw.ellipse((1836, 948, 1860, 972), fill="red")
+        return frame
+
+    ledger = Ledger(tmp_path, "123456789", SWARM)
+    inputs = []
+    frame = detail("银河最高消费记录", True)
+    current = detail("生物学大爆炸" if second == "换节点" else "银河最高消费记录", second != "无红点")
+    frames = iter((current, detail("银河最高消费记录", False)))
+    monkeypatch.setattr(rewards, "observe", lambda: next(frames))
+    monkeypatch.setattr(rewards, "sleep", lambda _: None)
+    monkeypatch.setattr(rewards, "click", lambda *xy: inputs.append(xy) or True)
+    if second == "一致":
+        rewards._claim(frame, SWARM, ledger)
+        assert inputs == [(1824, 984)]
+    else:
+        with pytest.raises(rewards.Intervention, match="额外奖励"):
+            rewards._claim(frame, SWARM, ledger)
+        assert not inputs
+
+
+def test_chapter_claim_rechecks_sibling_row(tmp_path, monkeypatch):
+    ledger = Ledger(tmp_path, "123456789", SWARM)
+    pending = _chapters(("收集章节「存护Ⅰ」", 518, 494), ("领取", 1418, 496))
+    moved = _chapters(("收集章节「记忆I」", 518, 494), ("领取", 1418, 496))
+    received = _chapters(("收集章节「存护Ⅰ」", 518, 494), ("已领取", 1418, 496))
+    frames = iter((moved, pending, pending, received))
+    inputs = []
+    monkeypatch.setattr(rewards, "observe", lambda: next(frames))
+    monkeypatch.setattr(rewards, "click", lambda *p: inputs.append(p))
+    monkeypatch.setattr(rewards, "sleep", lambda _: None)
+    assert rewards._claim(pending, SWARM, ledger) is pending
+    assert not inputs
+    assert rewards._claim(pending, SWARM, ledger) is received
+    assert inputs == [(1418, 496)]
+    assert ledger.data["chapters"] == {"存护I": 0}
+
+
+def test_stalled_gold_test_and_locked_challenge_do_not_block_first_clear(tmp_path):
+    ledger = Ledger(tmp_path, "123456789", GOLD)
+    ledger.observe(overview(("命途测试", 124, 648), ("0/9", 94, 682),
+                            ("使用自定义般【行者共生】通关「模拟宇宙：黄金与机械」", 799, 267), ("0/1", 1762, 268),
+                            ("使用「巡猎」命途通关「模拟宇宙：黄金与机械」（第五难度及以上）", 935, 532),
+                            ("0/1", 1764, 533)))
+    ledger.observe(overview(("初级难题", 122, 236), ("0/12", 99, 270),
+                            ("完成「模拟宇宙：黄金与机械」第五难度后解锁", 1188, 226),
+                            ("在折磨难度，难题等级大于等于1时通关", 704, 323), ("未解锁", 1764, 326)))
+    plans = []
+    for _ in range(19):
+        plans.append(ledger.goal())
+        ledger.finish_run(True)
+    assert any("首通" in plan["target"] for plan in plans)
+    assert not any(plan["challenge"] for plan in plans)
+    assert len({plan["die"] for plan in plans}) >= 3
+    ledger.observe(overview(("初级难题", 122, 236), ("1/12", 99, 270),
+                            ("在折磨难度，难题等级大于等于1时通关", 704, 323), ("已领取", 1764, 326)))
+    assert ledger.goal()["challenge"] == 2
+
+
+def test_stalled_swarm_trial_still_rotates_journey(tmp_path):
+    ledger = Ledger(tmp_path, "123456789", SWARM)
+    ledger.observe(page(("行者之道·远行", 171, 78),
+                        ("使用「巡猎」命途完成「模拟宇宙：寰宇蝗灾」第五难度", 819, 327),
+                        ("0/1", 1764, 328), mode=SWARM))
+    ledger.observe(page(("行者之道", 142, 76), ("在难度Ⅳ或以上进入空白区域", 1170, 340),
+                        ("0/3", 1710, 340), mode=SWARM))
+    plans = []
+    for _ in range(16):
+        plans.append(ledger.goal())
+        ledger.finish_run(False)
+    assert "空白" in plans[0]["target"]
+    assert len({plan["path"] for plan in plans if "远行" in plan["target"]}) >= 3
+
+
+def test_swarm_journey_requires_eight_paths_and_both_trails(tmp_path):
+    ledger = Ledger(tmp_path, "123456789", SWARM)
+    for path in SWARM_PATHS:
+        ledger.observe(page(("行者之道·远行", 171, 78),
+                            (f"使用「{path}」命途完成「模拟宇宙：寰宇蝗灾」第五难度", 819, 327),
+                            ("0/1", 1764, 328), mode=SWARM))
+        assert ledger.goal()["difficulty"] == 5
+        assert ledger.goal()["path"] == path
+        ledger.observe(page(("行者之道·远行", 171, 78),
+                            (f"使用「{path}」命途完成「模拟宇宙：寰宇蝗灾」第五难度", 819, 327),
+                            ("已领取", 1764, 328), mode=SWARM))
+    for trail in ("常规", "隐藏"):
+        assert not ledger._claimed("远行")
+        ledger.observe(page(("行者之道·远行", 171, 78),
+                            (f"点亮所有{trail}的【行者之道】", 792, 327), ("已领取", 1764, 328), mode=SWARM))
+    assert ledger._claimed("远行")
+    assert not ledger.complete()
+
+
+def test_path_test_uses_difficulty_five(tmp_path):
+    ledger = Ledger(tmp_path, "123456789", GOLD)
+    ledger.observe(overview(("测试12/12", 612, 223), ("命途测试", 123, 648),
+                            ("使用「巡猎」命途通关「模拟宇宙：黄金与机械」（第五难度及以上）", 935, 332),
+                            ("0/1", 1764, 333)))
+    assert ledger.goal()["path"] == "巡猎"
+    assert ledger.goal()["difficulty"] == 5
+
+
+def test_unrecognized_or_foreign_page_never_clicks(tmp_path, monkeypatch):
+    monkeypatch.setattr(rewards, "click", lambda *_: pytest.fail("未确认页面仍在点击"))
+    monkeypatch.setattr(rewards, "key", lambda *_: pytest.fail("未确认页面仍在按键"))
+    ledger = Ledger(tmp_path, "123456789", GOLD)
+    for frame in (page(("领取", 1730, 400)), page(("奖励一览", 152, 79), ("领取", 1730, 400), mode=SWARM)):
+        with pytest.raises(rewards.Intervention):
+            rewards.audit(frame, GOLD, ledger)
+
+
+def test_claim_verifies_dialog_and_returns_home(tmp_path, monkeypatch):
+    ledger = Ledger(tmp_path, "123456789", GOLD)
+    home = page(("开始探索", 958, 812), ("自定义拼装", 603, 512), ("玩法奖励", 128, 993))
+    listing = overview(("命途测试", 124, 648), ("领取", 1763, 402))
+    collected = overview(("命途测试", 124, 648), ("已领取", 1763, 402))
+    popup = page(("获得物品", 960, 303), ("点击空白处关闭", 960, 906))
+    difficulty = overview(("初级难题", 122, 236), ("未解锁", 1764, 326))
+    frames = iter((listing, listing, listing, popup, collected, collected, difficulty, difficulty, home))
+    inputs = []
+    monkeypatch.setattr(rewards, "click", lambda *p: inputs.append(p))
+    monkeypatch.setattr(rewards, "key", lambda k: inputs.append(k))
+    monkeypatch.setattr(rewards, "drag", lambda *p: inputs.append("drag"))
+    monkeypatch.setattr(rewards, "observe", lambda: next(frames))
+    monkeypatch.setattr(rewards, "sleep", lambda _: None)
+    assert rewards.audit(home, GOLD, ledger) is home
+    assert (1763, 402) in inputs
+    assert (960, 906) in inputs
+    assert inputs[-1] == "esc"
+    assert not ledger.complete()

@@ -929,6 +929,12 @@ def _run_action(action=None, no_run_immediately=False, workflow_name=None, workf
         task_power_request.acquire(log)
         return adb_check.run(game.get_game_controller("adb"))
 
+    if action in ("goldgears", "swarm"):
+        from tools.expansion import run
+
+        publish_progress(phase="execute")
+        return run("黄金与机械" if action == "goldgears" else "寰宇蝗灾", run_session)
+
     if action == "dreamland":
         from tools.dreamland import EpilogueWalkRequired, enter_dreamland, fast_input, game_screen_ready, run_flow
 

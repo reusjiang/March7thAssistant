@@ -1,0 +1,376 @@
+"""模拟宇宙扩展的局外奖励核对。只在目标玩法的已知页面领取。"""
+
+import numpy as np
+
+from module.logger import log
+
+from .actions import Intervention, click, drag, key, observe, sleep
+from .goals import GOLD, GROUPS, INDEX, SWARM, _clean, catalog_page, chapter_popup, chapter_rows, trail_detail, trail_nodes
+
+
+TITLE = (48, 18, 446, 127)
+SIDE = (42, 202, 417, 790)
+TAB = (450, 100, 1470, 190)
+CATALOGS = ("图鉴", *INDEX)
+
+
+def _verify_uid(frame, ledger):
+    if not ledger.account_matches(frame):
+        raise Intervention("画面上的 UID 与当前账号不符，已停止核对奖励。")
+
+
+def is_home(frame, mode):
+    return (frame.has(mode, area=TITLE, contains=True)
+            and frame.has("开始探索", "继续探索", "继续进度", area=(700, 650, 1220, 930))
+            and frame.has("玩法奖励", "自定义拼装", "觐见行迹", "行者之道", "解锁进度"))
+
+
+def _page(frame, mode):
+    if frame.has("取消", "是否", "确认购买", "覆盖存档", "消耗星琼", "消耗开拓力",
+                 area=(420, 330, 1500, 830), contains=True):
+        return ""
+    # 「践行方式」文字可能含「购买3个商品」，购买按钮仍需拦截。
+    if frame.has("购买", area=(420, 330, 1500, 830)):
+        return ""
+    if frame.has(SWARM if mode == GOLD else GOLD, area=TITLE, contains=True):
+        return ""
+    if is_home(frame, mode):
+        return "主页"
+    if mode == SWARM and chapter_popup(frame):
+        return "章节收集奖励"
+    if mode == SWARM and trail_detail(frame):
+        return "节点详情"
+    if frame.has("购买", area=(420, 330, 1500, 830), contains=True):
+        return ""
+    if (mode == GOLD and frame.has("进度奖励", area=(400, 238, 730, 338))
+            and frame.has("解锁所有秘闻", area=(417, 502, 815, 652), contains=True)):
+        return "秘闻奖励"
+    if (frame.has(mode, area=TITLE) and frame.has("解锁进度", area=(1440, 855, 1870, 1008), contains=True)
+            and frame.has("/13" if mode == SWARM else "/28", area=(1440, 855, 1870, 1008), contains=True)):
+        return "章节" if mode == SWARM else "秘闻"
+    if page := catalog_page(frame, mode):
+        return page
+    if frame.has("扩展装置", area=TITLE) and frame.has("图鉴", area=(500, 950, 750, 1050)):
+        return "模拟宇宙"
+    if (frame.has("模拟宇宙", area=TITLE) and frame.has("图鉴", area=(32, 145, 1880, 1040))
+            and frame.has("技能树", "扩展装置", "积分奖励") and not frame.has("不可知域", "差分宇宙", area=TITLE)):
+        return "模拟宇宙"
+    if frame.has(mode, area=TITLE, contains=True) and frame.has("奖励一览", "玩法奖励", area=TITLE):
+        if mode == GOLD and frame.has("难题", area=TAB) and frame.has("测试", area=TAB):
+            if frame.has("初级难题", "进阶难题", area=SIDE):
+                return "难题"
+            if frame.has("命途测试", "自定义", area=SIDE, contains=True):
+                return "测试"
+        if mode == SWARM:
+            return "奖励一览"
+    if mode == SWARM and frame.has("勤见行迹", "觐见行迹", "见行迹", area=TITLE) and frame.has(SWARM, area=TITLE):
+        if (frame.has("行者之道", area=(70, 210, 270, 340))
+                and (frame.has("点亮", area=(480, 155, 1410, 308), contains=True) or any(trail_nodes(frame)))):
+            return "行者之道"
+        return "觐见行迹"
+    sections = (("骰面图鉴", "秘闻", "秘闻一览", "秘闻进度") if mode == GOLD else
+                ("觐见行迹", "行者之道", "行者之道·远行", "寰宇蝗灾章节", "章节"))
+    for section in sections:
+        if frame.has(section, area=TITLE):
+            return section
+    return ""
+
+
+def _arrive(mode, ledger, expected, *, node_reward=None):
+    """识别到弹窗只关闭奖励展示。转场期间绝不连按 Esc。"""
+    for _ in range(8):
+        sleep(.55)
+        frame = observe()
+        _verify_uid(frame, ledger)
+        if frame.has("获得物品", "获得奖励", "获得道具", area=(560, 75, 1360, 459)):
+            close = frame.find("点击空白处关闭", "点击任意处关闭", area=(450, 690, 1460, 1070))
+            if close:
+                if node_reward:
+                    log.info(f"行者之道「{node_reward}」额外奖励到账：" +
+                             " ".join(l.text for l in frame.texts((300, 410, 1630, 710))))
+                    node_reward = None
+                click(*close.point)
+            continue
+        page = _page(frame, mode)
+        if page and (not expected or page in expected):
+            ledger.observe(frame)
+            return frame
+    raise Intervention(f"未能确认「{mode}」的奖励页面，请回到该玩法主页后继续。")
+
+
+def _chapter_button(frame):
+    for name, y in chapter_rows(frame):
+        button = frame.find("领取", "领取奖励", area=(1310, y - 27, 1495, y + 27))
+        if button and 353 <= y <= 798:
+            return name, button
+    return "", None
+
+
+def _notified(frame, x, y):
+    red, green, blue = frame.crop((x-14, y-14, x+15, y+15)).transpose(2, 0, 1)
+    return np.count_nonzero((red > 160) & (green < 115) & (blue < 120)) >= 90
+
+
+def _extra_gift(frame):
+    """行者之道已完成节点的额外奖励只有圆形礼盒，没有「领取」文字。"""
+    if not frame.has("额外奖励", area=(1220, 866, 1460, 940)) or not _notified(frame, 1848, 960):
+        return False
+    red, green, blue = frame.crop((1795, 955, 1853, 1013)).transpose(2, 0, 1)
+    return (np.count_nonzero((red > 210) & (green > 150) & (blue < 160)) > 1100
+            and np.count_nonzero(red[16:42, 16:42] < 85) > 125)
+
+
+def _claim(frame, mode, ledger):
+    _verify_uid(frame, ledger)
+    page = _page(frame, mode)
+    if not page or page in ("主页", "模拟宇宙"):
+        return frame
+    for _ in range(20):
+        button = frame.find("一键领取", "全部领取", "领取全部", area=(1030, 833, 1900, 1050))
+        if not button:
+            button = frame.find("领取", area=(1380, 205, 1890, 1030))
+        if not button and page == "秘闻奖励":
+            button = frame.find("领取", area=(514, 721, 725, 823))
+        if page == "章节收集奖励":
+            chapter, button = _chapter_button(frame)
+        if page == "节点详情":
+            button = frame.find("领取", "领取奖励", area=(1300, 460, 1880, 1010))
+            if not button and _extra_gift(frame):
+                current = observe()
+                _verify_uid(current, ledger)
+                if (_page(current, mode) != page or trail_detail(current) != trail_detail(frame)
+                        or not _extra_gift(current)):
+                    raise Intervention("行者之道节点或额外奖励已变化，已停止领取。")
+                if not click(1824, 984):
+                    raise Intervention("未能点击行者之道额外奖励，请核实礼盒状态。")
+                return _arrive(mode, ledger, {page, "行者之道"}, node_reward=trail_detail(current)[0])
+        if not button:
+            return frame
+        # 弹窗和奖励列表都可能被切换。再次截屏确认按钮和位置。
+        current = observe()
+        _verify_uid(current, ledger)
+        x, y = button.point
+        if _page(current, mode) != page or not current.has(button.text, area=(x-28, y-20, x+29, y+21)):
+            return _arrive(mode, ledger, {page})
+        if page == "章节收集奖励" and _chapter_button(current)[0] != chapter:
+            return _arrive(mode, ledger, {page})
+        if page == "节点详情" and trail_detail(current)[0] != trail_detail(frame)[0]:
+            raise Intervention("行者之道当前选中的节点发生变化，已停止领取。")
+        click(x, y)
+        sleep(.65)
+        previous = frame
+        frame = _arrive(mode, ledger, {page, "行者之道"} if page == "节点详情" else {page})
+        if page == "节点详情" and _page(frame, mode) != page:
+            return frame
+        if frame.has(button.text, area=(x-28, y-20, x+29, y+21)):
+            if _rows(previous) == _rows(frame):
+                return frame
+    return frame
+
+
+def _rows(frame):
+    return tuple(label.text for label in frame.texts((455, 201, 1860, 1000)))
+
+
+def _list(frame, mode, ledger, scroll=True):
+    page = _page(frame, mode)
+    frame = _claim(frame, mode, ledger)
+    if scroll and not frame.has("未解锁", area=(1640, 225, 1910, 1020)):
+        for _ in range(5 if page == "章节收集奖励" else 3):
+            before = _rows(frame)
+            if page == "章节收集奖励":
+                drag(907, 749, 907, 419)
+            else:
+                drag(1160, 869, 1160, 316)
+            sleep(.65)
+            frame = _arrive(mode, ledger, {page})
+            frame = _claim(frame, mode, ledger)
+            if before == _rows(frame):
+                break
+    return frame
+
+
+def _selectable_node(frame, x, y, state):
+    return (state in ("进行中", "待领取", "可领取", "领取奖励")
+            or state == "已完成" and _notified(frame, x+50, y-40))
+
+
+def _trail(frame, ledger):
+    """以名称和状态定位可见节点。图标在名称上方约 130 像素，点击后重新读右侧详情。"""
+    visited = set()
+    for _ in range(12):
+        if _page(frame, SWARM) != "行者之道":
+            break
+        available = [(state == "进行中", name, x, y)
+                     for name, (x, y), state in trail_nodes(frame)
+                     if _selectable_node(frame, x, y, state) and name not in visited and y >= 298]
+        if not available:
+            if visited or any(state == "进行中" for _, _, state in trail_nodes(frame)):
+                break
+            # 后续节点位于当前视野下方。只在仍处于已核实的任务树时滚动。
+            before = _rows(frame)
+            drag(1021, 829, 1021, 373)
+            frame = _arrive(SWARM, ledger, {"行者之道"})
+            if before == _rows(frame):
+                break
+            continue
+        _, name, x, y = min(available)
+        current = observe()
+        _verify_uid(current, ledger)
+        if _page(current, SWARM) != "行者之道":
+            return _arrive(SWARM, ledger, {"行者之道"})
+        if not any(n == name and abs(px - x) <= 18 and abs(py - y) <= 18 and _selectable_node(current, px, py, s)
+                   for n, (px, py), s in trail_nodes(current)):
+            # 行者之道首次打开时整棵树会上移约 30 像素。下一轮取新位置并再次复核。
+            frame = current
+            continue
+        visited.add(name)
+        click(x, y - 130)
+        frame = _arrive(SWARM, ledger, {"行者之道", "节点详情"})
+        if detail := trail_detail(frame):
+            if detail[0] != name:
+                raise Intervention("选中的行者之道与目标名称不符，请核对当前节点。")
+            frame = _claim(frame, SWARM, ledger)
+            if _page(frame, SWARM) == "节点详情":
+                key("esc")
+                frame = _arrive(SWARM, ledger, {"行者之道", "觐见行迹", "主页"})
+    return frame
+
+
+def _open_gold_rewards(frame, ledger):
+    """转场开始时可能仍截到主页。两次核实仍在主页后才允许再点一次。"""
+    expected = {"主页", "测试", "难题"}
+    for attempt in range(2):
+        _verify_uid(frame, ledger)
+        if _page(frame, GOLD) != "主页":
+            raise Intervention("未能确认黄金与机械主页，已停止操作。")
+        if frame.has("未解锁", "尚未解锁", area=(15, 845, 425, 1050), contains=True):
+            log.info("黄金与机械的玩法奖励尚未解锁，本次继续探索。")
+            return frame
+        button = frame.find("玩法奖励", area=(30, 900, 370, 1040))
+        if button:
+            click(*button.point)
+        elif attempt:
+            break
+        for _ in range(2 if button else 1):
+            frame = _arrive(GOLD, ledger, expected)
+            if _page(frame, GOLD) != "主页":
+                return frame
+    log.warning("未能从黄金与机械主页进入玩法奖励，本次跳过该页，保留已有进度。")
+    return frame
+
+
+def _gold(frame, ledger):
+    for tab, categories in (("测试", (*GROUPS, "命途测试")), ("难题", ("初级难题", "进阶难题"))):
+        if _page(frame, GOLD) != tab:
+            title = frame.find(tab, area=TAB)
+            if not title:
+                raise Intervention("没有识别到黄金与机械的奖励标签，已停止点击。")
+            click(*title.point)
+            frame = _arrive(GOLD, ledger, {tab})
+        for category in categories:
+            button = next((l for l in frame.texts(SIDE) if _clean(l.text).startswith(category)), None)
+            if button:
+                click(*button.point)
+                frame = _arrive(GOLD, ledger, {tab})
+                frame = _list(frame, GOLD, ledger, scroll=category not in GROUPS)
+    return frame
+
+
+def _return(frame, mode, ledger):
+    for _ in range(3):
+        if is_home(frame, mode):
+            return frame
+        if not _page(frame, mode):
+            break
+        key("esc")
+        frame = _arrive(mode, ledger, ())
+    raise Intervention(f"未能从奖励页返回「{mode}」主页，请手动返回再继续。")
+
+
+def audit_catalog(frame, ledger):
+    """总图鉴由模拟宇宙共享，只从明确的入口、栏目或奖励按钮操作。"""
+    mode = ledger.mode
+    page = _page(frame, mode)
+    if page not in (*CATALOGS, "主页", "模拟宇宙"):
+        return frame
+    _verify_uid(frame, ledger)
+    home = page if page in ("主页", "模拟宇宙") else None
+    if home:
+        button = frame.find("图鉴", "模拟宇宙图鉴", area=(32, 145, 1880, 1040))
+        if not button:
+            return frame
+        click(*button.point)
+        frame = _arrive(mode, ledger, CATALOGS)
+    else:
+        ledger.observe(frame)
+    frame = _claim(frame, mode, ledger)
+    for kind in INDEX:
+        if _page(frame, mode) != "图鉴":
+            break
+        button = frame.find(kind, kind[:2], area=(32, 135, 1880, 910))
+        if not button:
+            continue
+        click(*button.point)
+        frame = _arrive(mode, ledger, {"图鉴", kind})
+        frame = _claim(frame, mode, ledger)
+        if _page(frame, mode) == kind:
+            key("esc")
+            frame = _arrive(mode, ledger, {"图鉴", "主页", "模拟宇宙"})
+    for _ in range(2):
+        if _page(frame, mode) not in CATALOGS:
+            break
+        key("esc")
+        frame = _arrive(mode, ledger, {"图鉴", "主页", "模拟宇宙"})
+    if _page(frame, mode) not in ({home} if home else {"主页", "模拟宇宙"}):
+        raise Intervention("已停止核对图鉴，请回到模拟宇宙或当前扩展玩法的主页后继续。")
+    return frame
+
+
+def audit(frame, mode, ledger):
+    """从玩法主页或识别出的奖励子页面开始，核对后回到同一玩法主页。"""
+    _verify_uid(frame, ledger)
+    if mode != ledger.mode or not _page(frame, mode) or _page(frame, mode) == "模拟宇宙":
+        raise Intervention(f"没有识别到「{mode}」主页或奖励页面，无法核对领取状态。")
+    ledger.observe(frame)
+    frame = _return(_claim(frame, mode, ledger), mode, ledger)
+    if mode == GOLD:
+        with ledger.collect_test_groups():
+            frame = _open_gold_rewards(frame, ledger)
+            if _page(frame, GOLD) in ("测试", "难题"):
+                frame = _return(_gold(frame, ledger), mode, ledger)
+        links = (("骰面图鉴", (335, 180, 870, 380)), ("解锁进度", (1150, 510, 1630, 735)))
+    else:
+        links = (("玩法奖励", (30, 900, 370, 1040)),
+                  ("行者之道", (150, 120, 1780, 780)), ("觐见行迹", (150, 120, 1780, 780)),
+                  ("寰宇蝗灾章节", (180, 130, 1750, 780)), ("解锁进度", (1150, 510, 1630, 735)))
+    for name, area in links:
+        button = frame.find(name, area=area)
+        if name == "觐见行迹" and not button:
+            button = frame.find("勤见行迹", area=area)
+        if not button:
+            continue
+        click(*button.point)
+        sleep(.65)
+        frame = _arrive(mode, ledger, ())
+        if is_home(frame, mode):
+            continue
+        if (_page(frame, mode) in ("章节", "秘闻") and frame.has("解锁进度", area=(1440, 855, 1870, 1008), contains=True)):
+            click(1790, 939)
+            frame = _arrive(mode, ledger, ())
+            if mode == SWARM and _page(frame, mode) == "章节收集奖励":
+                frame = _list(frame, mode, ledger)
+            else:
+                frame = _claim(frame, mode, ledger)
+        elif mode == SWARM and _page(frame, mode) in ("奖励一览", "行者之道·远行"):
+            frame = _list(frame, SWARM, ledger)
+        elif mode == SWARM and _page(frame, mode) in ("觐见行迹", "行者之道"):
+            trail = frame.find("行者之道", area=(45, 130, 1880, 1040))
+            if trail and _page(frame, mode) == "觐见行迹":
+                click(*trail.point)
+                frame = _arrive(SWARM, ledger, {"行者之道"})
+            frame = _trail(frame, ledger)
+        else:
+            frame = _claim(frame, mode, ledger)
+        frame = _return(frame, mode, ledger)
+    return audit_catalog(frame, ledger)

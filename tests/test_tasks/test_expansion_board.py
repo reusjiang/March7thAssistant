@@ -171,12 +171,14 @@ def test_reward_chest_and_boss_background_tolerate_center_offsets():
 
 
 def test_shop_is_preferred_only_for_specific_goals():
-    def score(point, target):
-        return board._score(None, point, {"target": target}, None)
+    def score(point, target, enabled=False):
+        return board._score(None, point, {"target": target, "shop_enabled": enabled}, None)
 
     event, shop = (1044, 425), (1100, 522)
     with patch.object(board, "_kind", side_effect=lambda _, x, y: "交易" if x == 1100 else "事件"):
         assert score(event, "首通") > score(shop, "首通")
+        assert score(event, "首通", True) > score(shop, "首通", True)
+        assert score(shop, "首通", True) == score(shop, "首通")
         assert score(event, "进入交易区域") < score(shop, "进入交易区域")
 
 

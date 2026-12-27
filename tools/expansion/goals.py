@@ -139,6 +139,18 @@ def _checkmark(frame, y, center=1764):
     return float(score.max()) >= .64 or (center == 1405 and float(score.min()) <= -.64)
 
 
+def _swarm_first_claimed(frame):
+    """首通奖励格以白色圆圈和勾标记。逐个核实，避开下方的额外掉落。"""
+    pattern = np.zeros((47, 47), np.uint8)
+    cv2.circle(pattern, (23, 23), 17, 255, 2)
+    cv2.polylines(pattern, [np.int32([(15, 21), (22, 28), (39, 11)])], False, 255, 4)
+    for x in (1237, 1328, 1419, 1510):
+        white = cv2.inRange(frame.crop((x-31, 293, x+31, 353)), (215, 215, 215), (255, 255, 255))
+        if cv2.matchTemplate(white, pattern, cv2.TM_CCOEFF_NORMED).max() < .54:
+            return False
+    return True
+
+
 def chapter_popup(frame):
     return (frame.has("章节收集奖励", area=(437, 239, 751, 326))
             and frame.has("收集章节", "收集全部章节", area=(399, 337, 900, 823), contains=True))
@@ -250,7 +262,8 @@ class Ledger:
                 raise Intervention("未能读取本账号的指定队伍，请检查 party.json 中的四个角色名。") from exc
         self.data = dict(uid=self.uid, mode=mode, runs=0, wins=0, counts={}, tests={}, advanced={}, paths={},
                          first_claims=[], cleared_levels=[], cleared=0, challenge=0, challenge_rows=[],
-                         challenge_locked=False, trail="", journey={}, nodes={}, node_details={}, chapters={}, catalog={})
+                         challenge_locked=False, trail="", journey={}, nodes={}, node_details={}, chapters={}, catalog={},
+                         swarm_path_wins=[])
         if self.file and self.file.is_file():
             record = json.loads(self.file.read_text(encoding="utf-8"))
             if not isinstance(record, dict) or record.get("mode") != mode or record.get("uid") != self.uid:
@@ -401,6 +414,9 @@ class Ledger:
             level = max((_level(t) for x, y, t in labels if x > 1130 and 85 <= y < 205), default=0)
             if level and frame.has("首次通关奖励", area=(1130, 200, 1800, 527)):
                 claimed = frame.has("已领取", area=(1180, 330, 1870, 492))
+                if self.mode == SWARM and frame.has(SWARM, area=(30, 12, 460, 124)):
+                    self.data["first_page_seen"] = True
+                    claimed = claimed or _swarm_first_claimed(frame)
                 if claimed or frame.has("已通关", area=(1180, 230, 1870, 492)):
                     self._record_first(level, claimed)
         if self.mode == GOLD and mode_page and frame.has("自定义拼装", area=(300, 420, 875, 610)):
@@ -604,7 +620,21 @@ class Ledger:
                             and name != deferred and "冒险" not in name and "冒险" not in details.get(name, ""))
             journey = self.data["journey"]
             pending = [p for p in SWARM_PATHS if journey.get(p, 1)]
-            if active and not self._full("行者之道") and runs % 4 != 3:
+            # 以各档奖励实况为准。重复胜场和通关高难度都不能证明低难度已领奖。
+            missing = [i for i in range(1, 6) if i not in self.data["first_claims"]]
+            if self.data.get("first_page_seen") and missing and not self._claimed("首通"):
+                difficulty = missing[0]
+                path = "毁灭"
+                target = f"难度{difficulty}首通，优先走向首领"
+            elif (not missing and not self._full("远行") and
+                  (available := [p for p in pending if p not in self.data["swarm_path_wins"]
+                                 and (p != "繁育" or self._full("章节") or p in journey)])):
+                # 已领完首通才改排命途。远行未核实的胜利只用于排程，不算作领取凭据。
+                reported = [p for p in available if journey.get(p) == 1]
+                pool = reported or available
+                path = pool[(runs - wins) % len(pool)]
+                difficulty, target = 5, f"行者之道·远行，使用「{path}」命途通过难度Ⅴ"
+            elif active and not self._full("行者之道") and runs % 4 != 3:
                 node = active[(runs - runs // 4) % len(active)]
                 difficulty, preferred, plan = TRAIL_PLANS.get(node, (1, "", ""))
                 if node in details:
@@ -622,7 +652,7 @@ class Ledger:
                         path = preferred
                         break
                 target = f"行者之道，{trail}"
-            elif (pending and not self._full("远行") and (journey or self._full("章节"))
+            elif (missing and pending and not self._full("远行") and (journey or self._full("章节"))
                   and not (journey.get("隐藏") and runs % 4 == 2)):
                 turn = runs // 4 if trail and not self._full("行者之道") else runs
                 path = pending[turn % len(pending)]
@@ -640,11 +670,14 @@ class Ledger:
                 difficulty, target = 1, "优先收集未解锁的图鉴"
         return dict(path=path, target=target, difficulty=difficulty, die=die, challenge=challenge)
 
-    def finish_run(self, won: bool):
+    def finish_run(self, won: bool, *, swarm_path=None):
         self.data["runs"] += 1
         if won:
             self.data["wins"] += 1
             self.data["trail"] = ""
+            if (self.mode == SWARM and swarm_path in SWARM_PATHS
+                    and swarm_path not in self.data["swarm_path_wins"]):
+                self.data["swarm_path_wins"].append(swarm_path)
         self._save()
 
     def summary(self) -> str:

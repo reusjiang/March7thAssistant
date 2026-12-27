@@ -46,6 +46,14 @@ def test_selects_path_then_rechecks_confirmation(inputs):
     inputs.click.assert_called_once_with(1198, 458)
 
 
+def test_short_blessing_name_missing_but_all_paths_visible(inputs):
+    view = make(("选择祝福", 151, 80), ("体验：丢失的记忆", 552, 491), ("云镝逐步离", 1368, 490),
+                ("「记忆]", 552, 744), ("「丰饶】", 960, 744), ("「巡猎]", 1368, 744), ("确认", 1700, 972))
+    inputs.observe.return_value = view
+    assert rooms.step(view, "寰宇蝗灾", {"path": "巡猎"})
+    assert inputs.click.call_args_list == [call(1368, 458), call(1700, 972)]
+
+
 def discard_page():
     view = make(("寰宇蝗灾", 144, 52), ("丢弃祝福", 152, 80), ("请选择要丢弃的祝福", 960, 126),
                 ("确认", 1700, 972), ("帝弓断空彻太清", 552, 491), ("桑弧蓬矢", 960, 491),
@@ -224,6 +232,46 @@ def test_trade_walks_past_merchant_without_shopping(inputs):
     inputs.key.assert_not_called()
 
 
+@pytest.mark.parametrize("kind", ["交易", "休整"])
+def test_swarm_trade_only_opens_one_unambiguous_merchant(inputs, kind):
+    labels = ((kind, 80, 28), ("状态效果", 1811, 244), ("螺丝咕姆", 1266, 613), ("F", 1090, 612))
+    goal = {"shop_enabled": True}
+    moved = rooms.step(make(*labels, ("复活装置", 1266, 677)), "寰宇蝗灾", goal)
+    if kind == "休整":
+        inputs.hold.assert_called_once_with("d", 1.05)
+    else:
+        assert not moved
+    inputs.key.assert_not_called()
+    assert rooms.step(make(*labels), "寰宇蝗灾", goal)
+    assert goal["merchant"] == "螺丝咕姆"
+    assert not rooms.step(make(*labels), "寰宇蝗灾", goal)
+    inputs.key.assert_called_once_with("f")
+
+
+def test_rest_merchant_can_appear_while_walking_to_exit(inputs, monkeypatch):
+    view = make(("休整", 80, 28), ("状态效果", 1811, 244), ("觐见装置", 915, 330))
+    merchant = Mock(side_effect=[None, None, 1390])
+    monkeypatch.setattr(rooms, "_merchant_x", merchant)
+    goal = {"shop_enabled": True}
+    for _ in range(3):
+        assert rooms.step(view, "寰宇蝗灾", goal)
+    assert inputs.hold.call_args_list == [call("w", .5), call("w", .5), call("d", .63)]
+    inputs.key.assert_not_called()
+
+
+@pytest.mark.parametrize("kind,limit", [("休整", 4), ("交易", 2)])
+def test_missing_merchant_does_not_delay_departure(inputs, monkeypatch, kind, limit):
+    view = make((kind, 80, 28), ("状态效果", 1811, 244), ("觐见装置", 915, 330))
+    merchant = Mock(return_value=None)
+    monkeypatch.setattr(rooms, "_merchant_x", merchant)
+    goal = {"shop_enabled": True}
+    for _ in range(6):
+        assert rooms.step(view, "寰宇蝗灾", goal)
+    assert merchant.call_count == limit
+    assert inputs.hold.call_args_list == [call("w", .5)] * 6
+    inputs.key.assert_not_called()
+
+
 def test_spend_only_recognized_run_fragments(inputs):
     labels = [("事件", 128, 80), ("查看已有祝福", 1579, 66), ("米购买一个钻石盒。", 1474, 284)]
     view = make(*labels, ("消耗10宇宙碎片，获得1个奖励", 1577, 326))
@@ -247,6 +295,17 @@ def test_adventure_never_starts_timed_challenge(inputs):
         rooms.step(view, "黄金与机械", {})
     inputs.key.assert_not_called()
     inputs.hold.assert_not_called()
+
+
+def test_swarm_pot_challenge_walks_past_download_and_collects_chest(inputs):
+    labels = (("冒险", 80, 28), ("状态效果", 1811, 244), ("F", 1090, 612))
+    goal = {"pot_challenge": True}
+    assert rooms.step(make(*labels, ("下载装置", 1266, 613)), "寰宇蝗灾", goal)
+    inputs.key.assert_not_called()
+    assert rooms.step(make(*labels, ("开始挑战", 1266, 613)), "寰宇蝗灾", goal)
+    assert goal.get("pot_started")
+    assert rooms.step(make(*labels, ("普通战利品", 1278, 613)), "寰宇蝗灾", goal)
+    assert inputs.key.call_args_list == [call("f"), call("f")]
 
 
 def test_adventure_portal_blocked_but_device_after_manual_challenge_usable(inputs):
@@ -278,6 +337,14 @@ def test_lost_exit_attempts_two_offsets_then_stops(inputs, monkeypatch):
         for _ in range(12):
             rooms.step(view, "黄金与机械", goal)
     assert [action.args[0] for action in inputs.hold.call_args_list] == ["w", "s", "d", "w", "s", "a", "w"]
+
+
+def test_retrace_once_after_passing_device(inputs):
+    view = make(("事件", 80, 28), ("状态效果", 1811, 244))
+    goal = {}
+    for marker in (824, None, 824, None):
+        assert rooms._search_exit(view, goal, marker)
+    assert inputs.hold.call_args_list == [call("w", .5), call("s", .55), call("w", .5), call("w", .65)]
 
 
 def test_exit_reappearing_after_backstep_cancels_sidestep(inputs, monkeypatch):
@@ -395,6 +462,14 @@ def test_blocked_side_step_moves_past_counter(inputs):
     for _ in range(2):
         assert rooms.step(view, "寰宇蝗灾", goal)
     assert inputs.hold.call_args_list == [call("a", .2), call("w", .5)]
+
+
+def test_final_arena_walks_towards_slightly_off_center_device(inputs):
+    goal = {}
+    for x in (762, 758, 761, 750, 749):
+        view = make(("首领·虫群", 80, 28), ("状态效果", 1811, 244), ("觐见装置", x, 326))
+        assert rooms.step(view, "寰宇蝗灾", goal)
+    assert inputs.hold.call_args_list == [call("w", .5)] * 5
 
 
 def test_oscillating_device_marker_triggers_detour(inputs):

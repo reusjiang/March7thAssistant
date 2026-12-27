@@ -24,6 +24,8 @@ def run(mode, session):
         start_timer(90 * 60, ledger)
         return explore(mode, ledger)
     except (Intervention, ExpansionSelectionError) as exc:
+        from utils.screenshot_util import save_error_screenshot
         log.warning(str(exc))
+        save_error_screenshot(log, error=str(exc))
         session.note(error=str(exc), reason="expansion_review")
         return False

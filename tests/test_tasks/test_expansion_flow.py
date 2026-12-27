@@ -204,6 +204,90 @@ def test_difficulty_selection_precedes_download(ui):
     ui.click.assert_called_with(1541, 950)
 
 
+def test_swarm_reenter_uses_active_save_only(ui, tmp_path, monkeypatch):
+    book = Ledger(tmp_path, "123456789", SWARM)
+    room = frame(("战斗", 80, 28), ("状态效果", 1816, 244))
+    menu = frame(("模拟宇宙：寰宇蝗灾", 1520, 67), ("难度Ⅳ", 1516, 108), ("探索进度", 1520, 594),
+                 ("暂离", 1360, 812), ("结束并结算", 1402, 956))
+    office = frame(("黑塔的办公室", 120, 30), ("「模拟宇宙」", 1300, 620))
+    device = frame(("扩展装置", 151, 66), ("进行中", 847, 524), (SWARM, 878, 560))
+    saved = frame((SWARM, 153, 80), ("结束并结算", 1300, 959), ("继续进度", 1670, 960))
+    monkeypatch.setattr(flow, "selected_expansion", lambda f: SWARM)
+    monkeypatch.setattr(flow, "enter", Mock(return_value=saved))
+    ui.observe.side_effect = [room, menu, office, device, room]
+    assert flow._reenter_swarm(book) is room
+    assert ui.key.call_args_list == [call("esc"), call("f")]
+    assert ui.click.call_args_list == [call(1360, 812), call(1670, 960)]
+    assert book.data["runs"] == 0
+    ui.click.reset_mock()
+    ui.observe.side_effect = [room, menu, office, device]
+    monkeypatch.setattr(flow, "selected_expansion", lambda f: GOLD)
+    with pytest.raises(Intervention, match="存档"):
+        flow._reenter_swarm(book)
+    ui.click.assert_called_once_with(1360, 812)
+
+
+@pytest.mark.parametrize("area", ["战斗", "·事件·虫群", "战斗·虫群", "首领"])
+def test_swarm_only_retries_exit_once_per_room(ui, tmp_path, monkeypatch, area):
+    book = Ledger(tmp_path, "123456789", SWARM)
+    room = frame((area, 80, 28), ("状态效果", 1816, 244))
+    monkeypatch.setattr(flow, "_resume", Mock(return_value=room))
+    retry = Mock(return_value=room)
+    monkeypatch.setattr(flow, "_reenter_swarm", retry)
+    monkeypatch.setattr(flow, "step", Mock(side_effect=flow.rooms.ExitBlocked("出口受阻")))
+    with pytest.raises(Intervention, match="出口受阻"):
+        flow.explore(SWARM, book)
+    retry.assert_called_once_with(book)
+
+
+def test_swarm_entrance_stops_on_enemy_or_interaction(ui, monkeypatch, tmp_path):
+    book = Ledger(tmp_path, "123456789", SWARM)
+    book.party = ("一", "二", "三", "四")
+    first = frame(("战斗", 80, 28), ("状态效果", 1816, 244))
+    near = frame(("战斗", 80, 28), ("状态效果", 1816, 244))
+    near.interaction_ready = True
+    ui.observe.return_value = near
+    monkeypatch.setattr(flow, "_party_matches", Mock(return_value=True))
+    monkeypatch.setattr(flow.rooms, "hold", ui.move)
+    direction = Mock(return_value=None)
+    monkeypatch.setattr(flow.rooms, "_enemy_direction", direction)
+    assert flow._advance_from_entrance(first, book) is near
+    ui.move.assert_called_once_with("w", 2.6)
+    direction.return_value = (4, 1)
+    assert flow._advance_from_entrance(first, book) is first
+    assert ui.move.call_count == 1
+
+
+def test_swarm_entrance_crate_corner_stops_at_device(ui, monkeypatch, tmp_path):
+    book = Ledger(tmp_path, "123456789", SWARM)
+    book.party = ("一", "二", "三", "四")
+    room = frame(("战斗", 80, 28), ("状态效果", 1816, 244))
+    assert not flow.rooms._crate_corner(Frame(room.image.copy(), room.labels))
+    room.image.paste("lime", (1180, 290, 1290, 430))
+    assert not flow.rooms._crate_corner(Frame(room.image.copy(), room.labels))
+    room.image.paste((133, 104, 87), (100, 470, 590, 700))
+    room.image.paste((47, 72, 100), (740, 135, 1030, 350))
+    assert flow.rooms._crate_corner(room)
+    device = frame(("战斗", 80, 28), ("状态效果", 1816, 244), ("觐见装置", 780, 337))
+    ui.observe.side_effect = [room] * 5 + [device]
+    monkeypatch.setattr(flow, "_party_matches", Mock(return_value=True))
+    monkeypatch.setattr(flow.rooms, "hold", ui.move)
+    assert flow._advance_from_entrance(room, book) is device
+    assert ui.move.call_args_list == [call("w", 2.6), call("w", 2.1), call("w", 1.3),
+                                     call("s", 1.58), call("d", 3.35), call("d", 2.7)]
+
+
+def test_swarm_checks_selected_difficulty_even_when_left_labels_unreadable(ui):
+    view = frame((SWARM, 153, 80), ("模拟宇宙：寰宇蝗灾难度Ⅲ", 1366, 120),
+                 ("首次通关奖励", 1270, 254), ("通关可获得积分13000", 1324, 164),
+                 ("下载初始角色", 1541, 962))
+    goal = {"difficulty": 4}
+    assert flow.setup(view, SWARM, goal)
+    with pytest.raises(Intervention, match="难度"):
+        flow.setup(view, SWARM, goal)
+    ui.click.assert_called_once_with(127, 502)
+
+
 def test_red_difficulty_v_uses_two_visible_anchors(ui):
     view = frame((GOLD, 164, 80), ("难度V", 1521, 132), ("Ⅲ", 126, 396),
                  ("IV", 126, 503), ("下载初始角色", 1541, 950))
@@ -359,6 +443,14 @@ def test_dice_prompt_requires_full_match(ui, ledger, message):
     with pytest.raises(Intervention):
         flow.explore(GOLD, ledger)
     ui.click.assert_not_called()
+
+
+def test_pot_intro_allows_partial_room_title_but_not_confirmation():
+    labels = [("险", 92, 28), ("敲罐子挑战", 853, 416), ("目标1：击破数量15个", 951, 534),
+              ("点击空白处关闭", 964, 802)]
+    assert flow._pot_challenge(frame(*labels))
+    assert not flow._pot_challenge(frame(*labels, ("确认", 1210, 668)))
+    assert not flow._pot_challenge(frame(*labels[1:]))
 
 
 def test_final_boss_intro_identifies_gold_without_title(ui, ledger):

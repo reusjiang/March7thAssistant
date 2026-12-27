@@ -257,6 +257,28 @@ def test_rotation_never_marks_all_claimed(tmp_path, mode):
     assert not ledger.complete()
 
 
+def test_swarm_first_rewards_need_four_checks_and_override_repeat_wins(tmp_path):
+    ledger = Ledger(tmp_path, "123456789", SWARM)
+    ledger.data.update(wins=8, runs=8, nodes={"宇宙末日倒计时": "进行中"})
+    for lvl in ("Ⅲ", "I", "Ⅱ"):
+        view = page((f"模拟宇宙：寰宇蝗灾难度{lvl}", 1366, 120),
+                    ("首次通关奖励", 1270, 254), ("下载初始角色", 1541, 962), mode=SWARM)
+        draw = ImageDraw.Draw(view.image)
+        for x in (1237, 1328, 1419, 1510):
+            draw.ellipse((x-17, 306, x+17, 340), outline="white", width=2)
+            draw.line([(x-8, 321), (x-1, 328), (x+16, 311)], fill="white", width=5)
+            if x == 1419:
+                before = list(ledger.data["first_claims"])
+                ledger.observe(Frame(view.image.copy(), view.labels))
+                assert ledger.data["first_claims"] == before
+        ledger.observe(view)
+    restored = Ledger(tmp_path, "123456789", SWARM)
+    assert sorted(restored.data["first_claims"]) == [1, 2, 3]
+    assert restored.goal()["difficulty"] == 4
+    assert "首通" in restored.goal()["target"]
+    assert not restored._claimed("首通")
+
+
 def test_swarm_defers_adventure_without_marking_complete(tmp_path):
     ledger = Ledger(tmp_path, "123456789", SWARM)
     ledger.data["nodes"] = {"黑网大探险烁金风潮": "进行中", "另一个任务": "进行中", "生物学大爆炸": "进行中"}
@@ -443,6 +465,24 @@ def test_stalled_gold_test_and_locked_challenge_do_not_block_first_clear(tmp_pat
     ledger.observe(overview(("初级难题", 122, 236), ("1/12", 99, 270),
                             ("在折磨难度，难题等级大于等于1时通关", 704, 323), ("已领取", 1764, 326)))
     assert ledger.goal()["challenge"] == 2
+
+
+def test_swarm_after_first_claims_prefers_missing_paths_without_claiming_journey(tmp_path):
+    ledger = Ledger(tmp_path, "123456789", SWARM)
+    ledger.data["first_page_seen"] = True
+    ledger.data["nodes"]["生物学大爆炸"] = "进行中"
+    for level in range(1, 6):
+        ledger._record_first(level, True)
+    ledger.finish_run(True, swarm_path="毁灭")
+    assert ledger.goal()["path"] == "巡猎"
+    assert ledger.goal()["difficulty"] == 5
+    assert "远行" in ledger.goal()["target"]
+    ledger.finish_run(False, swarm_path="巡猎")
+    assert ledger.data["swarm_path_wins"] == ["毁灭"]
+    assert ledger.data["journey"] == {}
+    assert not ledger._claimed("远行")
+    ledger.data["journey"]["记忆"] = 1
+    assert ledger.goal()["path"] == "记忆"
 
 
 def test_stalled_swarm_trial_still_rotates_journey(tmp_path):

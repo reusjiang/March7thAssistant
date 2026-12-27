@@ -141,6 +141,16 @@ def event_page(index, description, kind="事件"):
     return page
 
 
+def test_tab_click_interrupted_rechecks_before_retry(ledger, controls):
+    initial = event_page(0, "全部事件[49/96]")
+    swarm = event_page(2, "寰宇蝗灾事件[10/20]")
+    gold = event_page(3, "黄金与机械事件[15/30]")
+    controls.click.side_effect = [False, True, True]
+    controls.observe.side_effect = [initial, swarm, gold]
+    catalog._visit_tabs(initial, "事件图鉴", ledger)
+    assert controls.click.call_args_list == [call(337, 144), call(337, 144), call(437, 144)]
+
+
 def test_only_logs_confirmed_target_mode_tabs(ledger, controls):
     all_events = event_page(0, "全部事件[49/96]")
     swarm = event_page(2, "寰宇蝗灾事件[10/20]")

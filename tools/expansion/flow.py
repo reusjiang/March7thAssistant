@@ -5,9 +5,9 @@ from collections import deque
 
 from module.logger import log
 from tasks.base.universe_expansion import select_expansion, selected_expansion
-from . import board, catalog, party, rewards, rooms
+from . import board, catalog, party, rewards, rooms, shop
 from .actions import Intervention, check, click, drag, key, observe, sleep
-from .goals import GOLD, SWARM
+from .goals import GOLD, SWARM, SWARM_PATHS
 
 TITLE = (30, 12, 460, 124)
 BOTTOM = (1050, 835, 1910, 1060)
@@ -77,6 +77,11 @@ def setup(frame, mode, goal):
             if goal.get("tried_difficulty"):
                 raise Intervention(f"未能选中难度 {wanted}，请核实解锁状态。")
             goal["tried_difficulty"] = True
+            if (mode == SWARM and frame.has("首次通关奖励", area=(1160, 214, 1510, 281))
+                    and frame.has("通关可获得积分", area=(1160, 135, 1710, 193), contains=True)
+                    and 1 <= wanted <= 5):
+                # PC 布局，左侧罗马数字可能被选中底色遮挡。下一帧仍须核实右侧标题。
+                return click(127, 178 + (wanted - 1) * 108)
             # 选中项的红色底会盖住数字。可用相邻两项交叉核实间距和位置。
             levels = [frame.find(num, roman, area=(60, 90, 205, 910))
                       for num, roman in zip(("I", "II", "III", "IV", "V"), "ⅠⅡⅢⅣⅤ")]
@@ -164,6 +169,24 @@ def step(frame, mode, goal):
         raise Intervention("遇到资源消耗或放弃进度的提示，已保留画面。")
     if frame.has(SWARM if mode == GOLD else GOLD, area=TITLE, contains=True):
         raise Intervention("当前玩法与指定的扩展不同，已停止。")
+    if (mode == SWARM and goal.get("shop_enabled") and frame.has(SWARM, area=TITLE)
+            and frame.has("事件", area=TITLE) and frame.has("休息区", area=(120, 850, 480, 985))
+            and frame.has("黑塔", area=rooms._EVENT_BOX) and frame.has("打开强化界面。", area=rooms._EVENT_BOX)):
+        option = "下次吧。" if goal.get("leaving_shop") else "打开强化界面。"
+        return press(frame, option, area=rooms._EVENT_BOX)
+    if mode == SWARM and goal.get("shop_enabled") and shop.rest_menu(frame):
+        return shop.rest_step(frame, goal)
+    if mode == SWARM and _blessing_vendor(frame):
+        if goal.get("leaving_shop") or goal.get("shop_enabled") is False:
+            leave = frame.find("离开", area=(1320, 600, 1880, 990), contains=True)
+            return bool(leave) and click(*leave.point)
+        button = frame.find("打开祝福商店", area=(1320, 590, 1870, 910), contains=True)
+        if button:
+            goal["shop_visited"] = True
+            goal["merchant"] = "螺丝咕姆"
+            log.info("查看螺丝咕姆的祝福商店")
+            return click(*button.point)
+        return False
     if _final_boss_info(frame, mode):
         return press(frame, "确认", area=(1210, 675, 1580, 795))
     if press(frame, "点击空白处关闭", "点击任意处关闭", area=(380, 600, 1550, 1080)):
@@ -220,6 +243,8 @@ class Watchdog:
             repeats = sum(len(prev & signature) >= .72 * max(len(prev), len(signature)) for prev in self.recent)
             limit = 32 if field else 15 if frame.has("难题等级", contains=True) else 10
             if repeats >= limit:
+                if field and _reentry_room(frame) and not rooms._locked(frame):
+                    raise rooms.ExitBlocked("在同一区域反复寻路，已停止移动。")
                 raise Intervention("同一画面反复出现，已停止重复操作。请处理当前画面后继续。")
             self.recent.append(signature)
 
@@ -256,7 +281,7 @@ def _party_matches(frame, party):
     expected = {name(member) for member in party}
     if all(rows) and expected <= seen:
         return True
-    if len(expected - seen) > 1 or sum(bool(row) for row in rows) < 3:
+    if len(expected - seen) > 2 or sum(bool(row) for row in rows) < 2:
         return False
     if not getattr(frame, "ocr_read", False):
         return False
@@ -264,7 +289,9 @@ def _party_matches(frame, party):
     for row, y in zip(rows, (321, 414, 508, 601)):
         if any(name(label.text) in expected for label in row):
             continue
-        labels = ocr.recognize_multi_lines(frame.crop((1570, y-28, 1780, y+24))) or []
+        import cv2
+        patch = frame.crop((1570, y-28, 1780, y+24))
+        labels = ocr.recognize_multi_lines(cv2.resize(patch, None, fx=2, fy=2)) or []
         seen.update(name(text) for _, (text, confidence) in labels if confidence >= .5)
     # 爻光名字的第一个字在队伍栏经常漏读，仅在另外三人都匹配时接受此特例。
     return expected <= seen or (expected - seen == {"爻光"} and "光" in seen)
@@ -285,6 +312,26 @@ def _check_party(frame, ledger):
             sleep(.4)
             frame = observe()
     raise Intervention("无法核实指定的四人队伍，已停止移动。请检查队伍中是否有" + "、".join(ledger.party))
+
+
+def _swarm_plane_intro(frame):
+    return (frame.has("第一位面", "第二位面", "第三位面", area=(780, 648, 1140, 737))
+            and frame.has("点击空白处关闭", area=(670, 810, 1250, 960))
+            and not frame.has("确认", "取消", "结算", contains=True))
+
+
+def _blessing_vendor(frame):
+    return (frame.has("螺丝咕姆祝福商店", area=(120, 820, 820, 1005), contains=True)
+            and frame.has("离开", area=(1320, 600, 1880, 990), contains=True)
+            and not frame.has("星琼", "开拓力", "购买", "古老梦华", "确认消费", contains=True))
+
+
+def _pot_challenge(frame):
+    return (frame.has("险", area=(0, 0, 230, 70), contains=True)
+            and frame.has("敲罐子挑战", area=(680, 300, 1280, 560), contains=True)
+            and frame.has("击破", area=(680, 390, 1580, 670), contains=True)
+            and frame.has("点击空白处关闭", area=(660, 700, 1260, 940))
+            and not frame.has("取消", "确认", "结算", contains=True))
 
 
 def _resume(mode, ledger):
@@ -312,6 +359,12 @@ def _resume(mode, ledger):
         press(frame, "取消", area=(600, 620, 910, 725))
         sleep(1)
         frame = observe()
+        if (mode == SWARM and frame.has("选择生效目标", area=board.PHASE)
+                and frame.has("毁灭·焦土征服", area=(400, 330, 895, 805), contains=True)
+                and frame.has("生效中", area=(400, 330, 895, 805))
+                and frame.has("没有符合条件的目标", area=board.SELECTION)):
+            _guard(frame, mode, ledger)
+            return frame
     if (frame.has("快捷结束并结算", area=(500, 630, 1010, 810))
             and frame.has("无法进入新关卡", area=(400, 420, 1500, 620), contains=True)
             and ledger.account_matches(frame)):
@@ -319,6 +372,10 @@ def _resume(mode, ledger):
         sleep(1)
         frame = observe()
     _guard(frame, mode, ledger)
+    if mode == SWARM and _pot_challenge(frame):
+        return frame
+    if mode == SWARM and (_swarm_plane_intro(frame) or _blessing_vendor(frame) or shop.catalog(frame)):
+        return frame
     if _final_boss_info(frame, mode):
         return frame
     if any(catalog._detail(frame, name) for name in catalog.CARDS):
@@ -343,6 +400,8 @@ def _resume(mode, ledger):
         sleep(1.2)
         frame = observe()
         _guard(frame, mode, ledger)
+    if mode == SWARM and frame.has(SWARM, contains=True) and frame.has("暂离") and difficulty(frame):
+        ledger.swarm_level = difficulty(frame)
     if rewards.is_home(frame, mode):
         return frame
     if frame.has(mode, contains=True) and frame.has("暂离", "暂离并保存", "继续探索"):
@@ -357,29 +416,164 @@ def _resume(mode, ledger):
     return enter(frame, mode, None if catalog_checked else ledger)
 
 
+def _reentry_room(frame):
+    area = (0, 0, 460, 70)
+    return frame.find("战斗", "休整", "事件", "首领", area=area) or next(
+        (label for label in frame.texts(area) if label.text.strip("·。，,") in ("事件·虫群", "战斗·虫群")), None)
+
+
+def _reenter_swarm(ledger):
+    """只从已核实的区域暂离，沿进行中的同一存档回到区域入口。"""
+    start = time.monotonic()
+    frame = observe()
+    _guard(frame, SWARM, ledger)
+    room = _reentry_room(frame)
+    if (frame.battle or not room
+            or not frame.has("状态效果", area=(1610, 150, 1910, 315), contains=True)
+            or frame.interaction_ready or rooms._locked(frame)):
+        raise Intervention("当前不是可安全暂离的区域，已保留进度。")
+    _check_party(frame, ledger)
+    key("esc")
+    sleep(1.3)
+    frame = observe()
+    _guard(frame, SWARM, ledger)
+    level = difficulty(frame)
+    if not (level and frame.has(SWARM, area=(1220, 20, 1810, 95), contains=True)
+            and frame.has("结束并结算", area=(1220, 890, 1810, 1010))
+            and frame.has("探索进度") and press(frame, "暂离", area=(1220, 748, 1810, 875))):
+        raise Intervention("未确认寰宇蝗灾暂离按钮，保留当前进度。")
+    log.info(f"暂离寰宇蝗灾难度{level}，尝试从区域入口重新寻路。")
+    for _ in range(12):
+        sleep(1)
+        frame = observe()
+        _guard(frame, SWARM, ledger)
+        if (frame.has("黑塔的办公室", area=TITLE, contains=True)
+                and frame.has("模拟宇宙", area=(1100, 540, 1550, 695), contains=True)):
+            key("f")
+            break
+    else:
+        raise Intervention("暂离后未找到模拟宇宙入口，存档已保留。")
+    sleep(2.5)
+    frame = observe()
+    _guard(frame, SWARM, ledger)
+    if not (frame.has("扩展装置", area=TITLE) and frame.has("进行中", area=(690, 407, 1110, 605))
+            and selected_expansion(frame) == SWARM):
+        raise Intervention("未核实进行中的寰宇蝗灾存档。")
+    frame = enter(frame, SWARM)
+    _guard(frame, SWARM, ledger)
+    if rewards.is_home(frame, SWARM) and press(frame, "继续探索", "继续进度", "开始探索", area=(700, 635, 1220, 936)):
+        sleep(1.7)
+        frame = observe()
+        _guard(frame, SWARM, ledger)
+    if not (frame.has("结束并结算") and frame.has(SWARM, area=TITLE, contains=True)
+            and difficulty(frame) in (0, level)
+            and press(frame, "继续进度", "继续探索", area=(1540, 912, 1900, 1020))):
+        raise Intervention("未核实原存档的继续进度按钮，已停止。")
+    for _ in range(12):
+        sleep(1)
+        frame = observe()
+        _guard(frame, SWARM, ledger)
+        if (any(s.text.strip("·。，,") == room.text.strip("·。，,") for s in frame.texts((0, 0, 460, 70)))
+                and frame.has("状态效果", area=(1610, 150, 1910, 315), contains=True)):
+            frame = _check_party(frame, ledger)
+            log.info(f"已返回{room.text}区域入口，暂离重进耗时 {time.monotonic() - start:.1f} 秒。")
+            return frame
+    raise Intervention("继续存档后未能核实当前区域。")
+
+
+def _advance_from_entrance(frame, ledger):
+    """重进后视角复位，可沿直路分段前进。遇到岔路、敌人或装置交还普通寻路。"""
+    if not ledger.party:
+        return frame
+    route = [("w", 2.6), ("w", 2.1), ("w", 1.3)]
+    for index, (direction, seconds) in enumerate(route):
+        check()
+        _guard(frame, SWARM, ledger)
+        if (frame.battle or not frame.has("战斗", area=(0, 0, 460, 70))
+                or not frame.has("状态效果", area=(1610, 150, 1910, 315), contains=True)
+                or rooms._blocked(frame) or frame.interaction_ready or rooms._locked(frame)
+                or rooms._enemy_direction(frame) or frame.has("装置", area=(0, 70, 1660, 750), contains=True)
+                or frame.texts(rooms._PROMPT) or not _party_matches(frame, ledger.party)):
+            break
+        if not rooms.hold(direction, seconds):
+            break
+        sleep(.25)
+        frame = observe()
+        if index == 2 and rooms._crate_corner(frame):
+            log.info("重进后识别到仙舟箱子旁的恢复罐，退回路口后沿右侧通道寻找装置。")
+            route.extend([("s", 1.58), ("d", 3.35), ("d", 2.7), ("d", .89)])
+    return frame
+
+
 def explore(mode, ledger):
     frame = _resume(mode, ledger)
     goal = ledger.goal()
+    actual_path = None
     watchdog = Watchdog()
     unknown = 0
     won = lost = False
     verified = False
+    last_area = ""
+    reentered = False
     for _ in range(4000):
         check()
-        if (goal.pop("_skip_empty_effect", False) and ledger.account_matches(frame)
-                and _empty_effect_prompt(frame)):
-            press(frame, "确认", area=(1020, 620, 1350, 725))
-            sleep(1)
+        if mode == SWARM and frame.has("新位面写入中", area=(660, 815, 1260, 960), contains=True):
+            for _ in range(35):
+                sleep(1)
+                frame = observe()
+                _guard(frame, mode, ledger)
+                if frame.labels and not frame.has("新位面写入中", contains=True):
+                    break
+            else:
+                raise Intervention("等待新位面加载超时，已保留当前进度。")
+            unknown = 0
+            continue
+        if goal.pop("_skip_empty_effect", False):
+            for attempt in range(3):
+                if ledger.account_matches(frame) and _empty_effect_prompt(frame):
+                    if click(*frame.find("确认", area=(1020, 620, 1350, 725)).point):
+                        sleep(1)
+                        frame = observe()
+                        break
+                elif not frame.has("是否放弃本次骰面效果", contains=True):
+                    break
+                sleep(.5)
+                frame = observe()
+        _guard(frame, mode, ledger)
+        if mode == SWARM:
+            level = getattr(ledger, "swarm_level", 0) or goal["difficulty"]
+            goal["shop_enabled"] = shop.enabled(level, goal.get("target", ""))
+            if shop.enhancement(frame) or shop.catalog(frame):
+                if goal.get("leaving_shop"):
+                    raise Intervention("未能离开商店，已停止重复操作。")
+                goal["shop_visited"] = goal["leaving_shop"] = True
+                if goal["shop_enabled"]:
+                    action = shop.enhance if shop.enhancement(frame) else shop.buy
+                    frame = action(frame, lambda current: _guard(current, mode, ledger))
+                else:
+                    key("esc")
+                    sleep(1.2)
+                    frame = observe()
+                continue
+        if mode == SWARM and _pot_challenge(frame):
+            goal["pot_challenge"] = True
+            goal.pop("pot_started", None)
+            press(frame, "点击空白处关闭", area=(660, 700, 1260, 940))
+            sleep(1.3)
             frame = observe()
             continue
-        _guard(frame, mode, ledger)
         if ledger.party and (not verified or party.download_page(frame, mode)):
             frame = _check_party(frame, ledger)
             _guard(frame, mode, ledger)
             verified = frame.has("状态效果", area=(1610, 150, 1910, 315), contains=True)
         if rewards.is_home(frame, mode):
             if won or lost:
-                ledger.finish_run(won and not lost)
+                if mode == SWARM and getattr(ledger, "swarm_level", 0) == 5 and actual_path:
+                    ledger.finish_run(won and not lost, swarm_path=actual_path)
+                else:
+                    ledger.finish_run(won and not lost)
+                actual_path = None
+                ledger.swarm_level = 0
                 if won and not lost and frame.has("规则说明", area=(1480, 15, 1900, 155)):
                     key("esc")
                     sleep(1.2)
@@ -415,9 +609,51 @@ def explore(mode, ledger):
             lost = True
         if not frame.battle:
             ledger.observe(frame)
+            if (mode == SWARM and frame.has(mode, area=TITLE) and frame.has("下载初始角色", area=BOTTOM)
+                    and difficulty(frame) and frame.has("首次通关奖励", area=(1130, 200, 1800, 527))):
+                ledger.swarm_level = difficulty(frame)
+                plan = ledger.goal()
+                if plan["target"] != goal["target"] or not goal.get("checked_level"):
+                    goal = plan
+                    goal["checked_level"] = True
+                    log.info(f"已核实首通奖励 {ledger.data['first_claims']}，本轮计划为{goal['target']}，命途「{goal['path']}」")
+            if mode == SWARM and frame.has("状态效果", area=(1610, 150, 1910, 315), contains=True):
+                area = next((label.text.strip("·。") for label in frame.texts((0, 0, 460, 70)) if len(label.text) >= 2), "")
+                if area and area != last_area:
+                    log.info(f"寰宇蝗灾进入区域「{area}」")
+                    last_area = area
         try:
+            if mode == SWARM:
+                if frame.has("选择移动目标", area=(640, 80, 1260, 190)):
+                    for label in frame.texts((420, 398, 870, 492)):
+                        name = label.text.strip("【「[").split("·")[0]
+                        if name in SWARM_PATHS and "·" in label.text:
+                            actual_path = goal["path"] = name
+                    if "rest_expected" in goal:
+                        balance = shop.number(frame, (1670, 114, 1790, 173))
+                        if balance == goal["rest_expected"]:
+                            log.info(f"已核实休息区消费，棋盘余额 {balance} 宇宙碎片。")
+                        else:
+                            log.warning("未能在棋盘核实休息区消费后的余额，不重新支付。")
+                    for name in ("shop_steps", "shop_misses", "shop_visited", "merchant", "leaving_shop",
+                                 "pot_challenge", "pot_started",
+                                 "rest_paid", "rest_expected", "rest_selected", "shop_exit_steps"):
+                        goal.pop(name, None)
             watchdog.inspect(frame)
             handled = step(frame, mode, goal)
+            if handled and frame.has("选择移动目标", "进入位面", area=(0, 0, 1920, 1030)):
+                reentered = False
+        except rooms.ExitBlocked:
+            if mode != SWARM or reentered or not _reentry_room(frame):
+                raise
+            reentered = True
+            frame = _advance_from_entrance(_reenter_swarm(ledger), ledger)
+            watchdog = Watchdog()
+            unknown = 0
+            for k in tuple(goal):
+                if k.startswith(("exit_", "enemy_")):
+                    goal.pop(k)
+            continue
         except Intervention:
             ledger.checkpoint(frame)
             raise
@@ -425,7 +661,7 @@ def explore(mode, ledger):
             unknown = 0
         else:
             unknown += 1
-            if unknown >= 10:
+            if unknown >= (25 if not frame.labels else 10):
                 ledger.checkpoint(frame)
                 raise Intervention("未识别到可继续的操作，保留当前画面，请检查本次运行记录。")
         sleep(1.5 if frame.battle else .75)

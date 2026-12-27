@@ -175,7 +175,22 @@ def _visit_tabs(frame, name, ledger):
     targets = range(len(points)) if name == "祝福图鉴" else (2, 3)
     for i in targets:
         if active != i:
-            click(*points[i])
+            for attempt in range(3):
+                if click(*points[i]) is not False:
+                    break
+                sleep(.8)
+                frame = observe()
+                _safe(frame, ledger)
+                points, selected = _tabs(frame, name)
+                if (_detail(frame, name) != counter or _panel(frame) or len(points) <= i
+                        or selected not in (i, active)):
+                    raise Intervention(f"「{name}」分栏在点击期间变化，已停止切换。")
+                if selected == i:
+                    break
+            else:
+                from module.logger import log
+                log.warning(f"鼠标操作持续受阻，稍后再核对「{name}」剩余分栏。")
+                return
             frame = _wait(ledger, lambda f: _detail(f, name) == counter and _tabs(f, name)[1] == i,
                           f"无法确认「{name}」分栏，已停止切换。")
             active = i

@@ -10,8 +10,9 @@ import numpy as np
 from tasks.weekly import divergent_cards as cards
 from tasks.weekly import unknowable_ui as ui
 
+from . import audience
 from .actions import Intervention, attack, click, hold, key, observe, sleep, turn_left
-from .goals import GOLD_PATHS
+from .goals import GOLD_PATHS, SWARM
 
 
 _TITLE = (20, 15, 510, 175)
@@ -345,9 +346,17 @@ class ExitBlocked(Intervention):
     """找不到出口且已尝试过局部绕行。"""
 
 
-def _search_exit(frame, goal, marker=None):
+def _search_exit(frame, goal, marker=None, nav=None):
     """可能已走过装置或被坡道边缘挡住。两侧背景都静止时才退回一步，下一帧重新找目标。"""
     swarm_room = frame.has("事件·虫群", "战斗·虫群", area=(0, 0, 460, 70))
+    if nav and marker is None and "exit_sweep" in goal:
+        # 战后先扫一圈。每四次转向重新读文字，整圈没命中再恢复普通的分段探路。
+        step = goal["exit_sweep"]
+        if step < 14:
+            goal["exit_sweep"] += nav.scan(min(4, 14 - step))
+            goal["exit_refresh"] = True
+            return True
+    goal.pop("exit_sweep", None)
     if (marker is None and goal.get("exit_samples") and not goal.get("exit_retraced")
             and frame.has("事件", "战斗", area=(0, 0, 460, 70))
             and not frame.interaction_ready and not _locked(frame)):
@@ -393,6 +402,11 @@ def _search_exit(frame, goal, marker=None):
                 raise Intervention("未能返回虫群区域的路口，已停止寻找出口。")
             goal["exit_scan"] += 1
             return True
+        if nav:
+            limit = 14 if step < 14 else 22
+            goal["exit_scan"] += nav.scan(min(4, limit - step))
+            goal["exit_refresh"] = True
+            return True
         if not turn_left():
             raise Intervention("转向未执行，已停止寻找出口。")
         goal["exit_scan"] += 1
@@ -425,6 +439,12 @@ def _search_exit(frame, goal, marker=None):
             return hold("s", .45)
     else:
         goal.pop("exit_samples", None)
+    if nav and marker is not None and abs(marker - 960) > audience.TOLERANCE:
+        # 转向后画面必然变化。只有前进后才使用两侧背景判断是否被桌椅挡住。
+        goal.pop("exit_view", None)
+        nav.approach(marker)
+        goal["exit_refresh"] = True
+        return True
     if marker is not None and abs(marker - 960) > close_to_center:
         # 靠柜台一侧横移会被挡住。目标没有靠近中心时，先向前走出柜台的范围。
         previous = goal.get("exit_offset")
@@ -442,7 +462,7 @@ def _search_exit(frame, goal, marker=None):
         backstep = swarm_room or frame.has("首领", "首领·虫群", "虫群·首领", "休整", area=(0, 0, 460, 70))
         if marker is None and (backstep or frame.has("战斗", area=(0, 0, 460, 70))):
             goal.pop("exit_view")
-            if backstep:
+            if backstep or nav:
                 # 贴墙转向时镜头会被角色遮住。先退回房间，下一帧优先核对交互和装置。
                 if not hold("s", .85):
                     raise Intervention("未能从墙边退回，请手动走到区域出口旁。")
@@ -460,6 +480,10 @@ def _search_exit(frame, goal, marker=None):
             return hold("a" if (marker < 960) != bool(attempts) else "d", .85)
         goal["exit_side"] = "d" if attempts == 0 else "a"
         return hold("s", .85)
+    if nav and marker is not None:
+        nav.approach(marker)
+        goal["exit_refresh"] = True
+        return True
     return hold("w", .5 if marker is not None else .65)
 
 
@@ -520,18 +544,19 @@ def _approach_merchant(frame, goal, prompt, interact):
     return hold("a" if x < 960 else "d", .36 if abs(x - 960) < 320 else .63)
 
 
-def _field(frame, kind, goal):
+def _field(frame, kind, goal, mode):
     if kind != "冒险":
         goal.pop("approach_adventure", None)
     interact = _hotkey("hotkey_interact", "f")
-    prompt = (frame.interaction_ready or frame.has(interact.upper(), area=_KEYCAP)
-              or frame.match(f"./assets/images/share/base/key_prompts/{interact}.png", _KEYCAP, .88))
+    prompt = audience.prompt(frame, interact) if mode == SWARM else (
+        frame.interaction_ready or frame.has(interact.upper(), area=_KEYCAP)
+        or frame.match(f"./assets/images/share/base/key_prompts/{interact}.png", _KEYCAP, .88))
     if (kind in ("交易", "休整") and goal.get("shop_enabled") and not goal.get("shop_visited")
             and _approach_merchant(frame, goal, prompt, interact)):
         return True
     if prompt:
         goal.pop("enemy_scan", None)
-        for name in ("exit_view", "exit_retries", "exit_side", "exit_bypass", "exit_scan", "exit_offset",
+        for name in ("exit_view", "exit_retries", "exit_side", "exit_bypass", "exit_scan", "exit_offset", "exit_sweep",
                      "exit_samples", "exit_detour", "exit_retraced", "edge_step", "scenery", "bypass",
                      "wall_return", "wall_returned"):
             goal.pop(name, None)
@@ -575,11 +600,14 @@ def _field(frame, kind, goal):
                    or (kind == "命途狭间" and row.text in ("觐见", "离开"))]
         if len(choices) != 1:
             return False
-        key(interact)
-        return True
+        if mode == SWARM and any("见装置" in item.text for item in choices):
+            if not frame.ocr_read or len([s for s in frame.texts(_PROMPT) if re.search(r"[一-龥]", s.text)]) != 1:
+                return False
+        return key(interact)
     if _locked(frame):
         goal.pop("enemy_scan", None)
         goal.pop("exit_scan", None)
+        goal.pop("exit_sweep", None)
         # 锁定发生在普攻射程外。每次靠近一小段再复查，避免表演攻击动画却没有缩短距离。
         if hold("w", .65) is False:
             return False
@@ -628,8 +656,13 @@ def _field(frame, kind, goal):
     markers = [label.point[0] for label in frame.texts((0, 115, 1660, 850))
                if (label.text in _INTERACTIONS[1:] or re.fullmatch(r".见装置", label.text))
                and not (1020 <= label.point[0] < 1660 and 525 <= label.point[1] < 750)]
+    nav = None
+    shopping = kind in ("交易", "休整") and goal.get("shop_enabled") and not goal.get("shop_visited")
+    if mode == SWARM and not shopping and kind not in ("冒险", "命途狭间"):
+        nav = audience.navigator(frame, interact)
     if markers:
-        return _search_exit(frame, goal, min(markers, key=lambda x: abs(x - 960)))
+        marker = min(markers, key=lambda x: abs(x - 960))
+        return _search_exit(frame, goal, marker, nav)
     if kind == "战斗" and frame.has("战斗·虫群", area=(0, 0, 460, 70)):
         # 雪地小屋会遮住装置名称的前半部分。只用残缺标签绕行，不直接交互。
         partial = next((s for s in frame.texts((50, 145, 1640, 485))
@@ -639,7 +672,10 @@ def _field(frame, kind, goal):
             goal["exit_side"] = "a" if partial.point[0] < 960 else "d"
             goal.pop("exit_scan", None)
             return hold("s", .95)
-    if kind in ("战斗", "精英", "虫群") and (direction := _enemy_direction(frame)):
+    direction = _enemy_direction(frame) if kind in ("战斗", "精英", "虫群") else None
+    if direction:
+        nav = None
+        goal.pop("exit_sweep", None)
         # 还没锁定的敌人可能在身后，此时找不到觐见装置。每转一次就复核小地图。
         forward, offset = direction
         if forward < abs(offset) * 1.2 and goal.get("enemy_scan", 0) < 12:
@@ -654,6 +690,8 @@ def _field(frame, kind, goal):
             and not goal.get("edge_step")):
         goal["edge_step"] = True
         return hold("a", .55)
+    if nav and (marker := audience.locate(frame)) is not None:
+        return _search_exit(frame, goal, marker, nav)
     portals = ui.portal_targets(frame, stop_on_match=True)
     if portals:
         _approach(portals[0].point[0])
@@ -677,7 +715,7 @@ def _field(frame, kind, goal):
         return hold("w", .65)
     if kind in ("战斗", "精英", "首领", "虫群", "自我认知", "事件", "奖励", "遭遇", "休整", "交易", "空白"):
         # 只迈一小步。下轮必须重新识别标题、敌人锁定和交互键。
-        return _search_exit(frame, goal)
+        return _search_exit(frame, goal, nav=nav)
     if kind == "冒险" and goal.get("approach_adventure", 0) < 15:
         goal["approach_adventure"] = goal.get("approach_adventure", 0) + 1
         if goal.get("pot_started") and frame.has("剩余时间", area=(730, 0, 1190, 195)):
@@ -720,6 +758,8 @@ def step(frame: ui.Frame, mode: str, goal: dict) -> bool:
     if title:
         return _card(frame, title, goal)
     if frame.battle:
+        if mode == SWARM:
+            goal["exit_sweep"] = 0
         # 仅在两帧均确认自动战斗关闭时才切换，避免在加载和退场时误按。
         disabled = "./assets/images/share/base/not_auto.png"
         area = (0, 900, 160, 1040)
@@ -734,17 +774,17 @@ def step(frame: ui.Frame, mode: str, goal: dict) -> bool:
                            "事件·异常", "事件·虫群", "战斗·虫群", "事件异常",
                            "空白", "冒险", "虫群", "首领·虫群", "虫群·首领", "命途狭间", area=(0, 0, 460, 70))
         if title:
-            return _field(frame, "事件" if title.text.startswith("事件") else title.text.split("·")[0], goal)
+            return _field(frame, "事件" if title.text.startswith("事件") else title.text.split("·")[0], goal, mode)
         for label in frame.texts((0, 0, 460, 70)):
             name = label.text.strip("·。，,")
             if name in ("交易", "休整", "战斗", "事件", "冒险", "事件·虫群", "战斗·虫群"):
-                return _field(frame, name.split("·")[0], goal)
+                return _field(frame, name.split("·")[0], goal, mode)
         # 林木纹理有时会被合并到“事件”后面。只向已显示名称的装置靠近。
         if (frame.has("事件", area=(0, 0, 230, 65), contains=True)
                 and frame.has("觐见装置", "勤见装置", area=(0, 115, 1660, 495))):
-            return _field(frame, "事件", goal)
+            return _field(frame, "事件", goal, mode)
     if frame.has("事件", area=_TITLE):
         return _event(frame, goal)
     header = "".join(l.text for l in sorted(frame.texts((0, 10, 710, 85)), key=lambda l: l.point[0]))
     room = _FIELD.search(header)
-    return _field(frame, room[1], goal) if room else False
+    return _field(frame, room[1], goal, mode) if room else False

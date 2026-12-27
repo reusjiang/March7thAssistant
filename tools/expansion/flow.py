@@ -5,7 +5,7 @@ from collections import deque
 
 from module.logger import log
 from tasks.base.universe_expansion import select_expansion, selected_expansion
-from . import board, catalog, party, rewards, rooms, shop
+from . import audience, board, catalog, party, rewards, rooms, shop
 from .actions import Intervention, check, click, drag, key, observe, sleep
 from .goals import GOLD, SWARM, SWARM_PATHS
 
@@ -200,7 +200,8 @@ def step(frame, mode, goal):
         if current.has("选择祝福", area=TITLE) and current.has("可选择对应的命途回响", contains=True):
             press(current, "确认")
         return True
-    if (frame.has("觐见装置", area=(350, 105, 1550, 560))
+    # 蝗灾的装置统一由区域逻辑核对交互键、名称及受保护选项。
+    if (mode == GOLD and frame.has("觐见装置", area=(350, 105, 1550, 560))
             and frame.has("勤见装置", area=(1150, 555, 1560, 689))
             and not frame.has("冒险", area=(1130, 540, 1650, 720), contains=True)
             and frame.has("状态效果", contains=True)):
@@ -493,7 +494,8 @@ def _advance_from_entrance(frame, ledger):
                 or not frame.has("状态效果", area=(1610, 150, 1910, 315), contains=True)
                 or rooms._blocked(frame) or frame.interaction_ready or rooms._locked(frame)
                 or rooms._enemy_direction(frame) or frame.has("装置", area=(0, 70, 1660, 750), contains=True)
-                or frame.texts(rooms._PROMPT) or not _party_matches(frame, ledger.party)):
+                or frame.texts(rooms._PROMPT) or not _party_matches(frame, ledger.party)
+                or audience.locate(frame) is not None):
             break
         if not rooms.hold(direction, seconds):
             break
@@ -625,6 +627,9 @@ def explore(mode, ledger):
         try:
             if mode == SWARM:
                 if frame.has("选择移动目标", area=(640, 80, 1260, 190)):
+                    for name in tuple(goal):
+                        if name.startswith(("exit_", "enemy_")):
+                            goal.pop(name)
                     for label in frame.texts((420, 398, 870, 492)):
                         name = label.text.strip("【「[").split("·")[0]
                         if name in SWARM_PATHS and "·" in label.text:
@@ -664,6 +669,6 @@ def explore(mode, ledger):
             if unknown >= (25 if not frame.labels else 10):
                 ledger.checkpoint(frame)
                 raise Intervention("未识别到可继续的操作，保留当前画面，请检查本次运行记录。")
-        sleep(1.5 if frame.battle else .75)
+        sleep(.12 if goal.pop("exit_refresh", False) else 1.5 if frame.battle else .75)
         frame = observe()
     raise Intervention("达到本轮操作次数上限，未确认已领完。")

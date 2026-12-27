@@ -34,11 +34,20 @@ def sleep(seconds):
         time.sleep(min(.15, max(0, until - time.monotonic())))
 
 
-def observe():
+def _capture():
     check()
     if auto.take_screenshot() is False or auto.screenshot is None:
         raise Intervention("无法获取游戏画面，请检查游戏窗口。")
-    frame = Frame.read(auto.screenshot.copy())
+    return auto.screenshot.copy()
+
+
+def visual_frame():
+    """短步移动和转向之间只看图像，不用于点击或确认交互。"""
+    return Frame(_capture(), ocr_read=False)
+
+
+def observe():
+    frame = Frame.read(_capture())
     if _ledger and not _ledger.account_matches(frame):
         raise Intervention("画面上的 UID 与指定账号不符，已停止操作。")
     return frame
@@ -75,5 +84,20 @@ def attack():
     return _send(auto.press_mouse, wait_time=.08)
 
 
+def turn(dx):
+    from module.config.platform import get_control_backend
+
+    if get_control_backend(cfg) == "local" and not auto.input_handler.is_background:
+        # 本地前台输入后端没有相对位移接口，沿用不可知域的窗口切换和转向方式。
+        import ctypes
+        from module.game import get_game_controller
+
+        check()
+        if get_game_controller().switch_to_game(force=True) is False:
+            raise Intervention("未能切回游戏窗口，停止转向。")
+        return _send(ctypes.windll.user32.mouse_event, 0x0001, dx, 0, 0, 0)
+    return _send(auto.input_handler.mouse_move_relative, dx, 0)
+
+
 def turn_left():
-    return _send(auto.input_handler.mouse_move_relative, -240, 0)
+    return turn(-240)

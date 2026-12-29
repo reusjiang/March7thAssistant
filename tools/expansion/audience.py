@@ -31,9 +31,15 @@ def locate(frame):
     rgb = cv2.resize(frame.crop((0, 180, 1680, 828)), (560, 216), interpolation=cv2.INTER_AREA)
     r, g, b = cv2.split(rgb)
     glow = cv2.subtract(b, cv2.max(r, g))
-    best, marker = .60, None
+    return _glowing_device(rgb, glow)
+
+
+def _glowing_device(rgb, glow, *, backlit=False):
+    best, marker = (.57 if backlit else .60), None
     for template in _templates():
         h, w = template.shape
+        if backlit and not 26 <= h <= 74:
+            continue
         _, score, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(glow, template, cv2.TM_CCOEFF_NORMED))
         if score < best:
             continue
@@ -46,9 +52,43 @@ def locate(frame):
         patch = glow[y:y+h, x:x+w]
         band = patch[h//6:h*5//6]
         sides = np.hstack((band[:, w//6:w//3], band[:, w*2//3:w*5//6]))
+        if backlit:
+            # 金色屏障使侧光偏红，须另外看到周围的暖色和底端集中的蓝紫尖。
+            r, g, b = rgb[y:y+h, max(0, x-w):x+2*w].astype(np.int16).transpose(2, 0, 1)
+            if ((r > 145) & (r-g > 22) & (r-b > 40)).mean() < .07 or upper - lower < 50:
+                continue
+            if patch[h*4//5:, w//3:w*2//3].mean() < 35:
+                continue
         if sides.mean() >= 38 and patch[h*4//5:, w//3:w*2//3].mean() >= 20:
             best, marker = score, (x + w//2) * 3
     return marker
+
+
+def _backlit_device(frame):
+    """雪地精英区的装置紧挨金色屏障，蓝红差值不足时用蓝绿差值复查。"""
+    rgb = cv2.resize(frame.crop((0, 180, 1680, 828)), (560, 216), interpolation=cv2.INTER_AREA)
+    return _glowing_device(rgb, cv2.subtract(rgb[:, :, 2], rgb[:, :, 1]), backlit=True)
+
+
+def _sealed_device(frame):
+    """战斗尚未清完时，金色封条横穿紫色柱身。仅用于引路，不能作为交互依据。"""
+    r, g, b = frame.crop((0, 240, 1680, 625)).astype(np.int16).transpose(2, 0, 1)
+    gold = (r > 190) & (g > 123) & (g - b > 43) & (r - b > 78)
+    # 远处柱身中央的白光会把封条分成两段，实机中间最多缺 6 个像素。
+    bars = cv2.morphologyEx(gold.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((1, 7), np.uint8))
+    violet = (b > 98) & (b - r > 35) & (b - g > 48)
+    candidates = []
+    for x, y, w, h, area in cv2.connectedComponentsWithStats(bars)[2][1:]:
+        # 避开屏障上的金线、布景灯和角色特效，必须在横条中央上下同时看到紫色。
+        if not (32 <= w <= 165 and 2 <= h <= 16 and 6 <= w/h <= 24 and area >= .5*w*h):
+            continue
+        cx, cy = x + w//2, y + h//2
+        if cy < w//2 or cy + w//2 > violet.shape[0]:
+            continue
+        core = violet[:, cx-w//6:cx+w//6]
+        if core[cy-w//2:y].mean() > .12 and core[y+h:cy+w//2].mean() > .22:
+            candidates.append(int(cx))
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def prompt(frame, key):
@@ -71,6 +111,16 @@ class Navigator:
         self.interact = interact
         self.hud = _hud(frame)
         self.cloud = get_control_backend(cfg) == "cloud"
+        self.combat_room = frame.has("战斗", area=(0, 0, 460, 70), contains=True)
+        self.elite_room = frame.has("精英", area=(0, 0, 460, 70), contains=True)
+
+    def target(self, frame):
+        marker = locate(frame)
+        if marker is None and self.combat_room:
+            return _sealed_device(frame)
+        if marker is None and self.elite_room:
+            return _backlit_device(frame)
+        return marker
 
     def _next(self):
         frame = visual_frame()
@@ -96,36 +146,49 @@ class Navigator:
             frame = self._rotate(-240)
             if frame is None:
                 return step
-            marker = locate(frame)
+            marker = self.target(frame)
             if marker is not None:
                 log.info(f"转向扫描发现觐见装置，横坐标 {marker}。")
                 return step
         return count
 
-    def approach(self, marker):
-        """最多校正四次、前进十小步。目标丢失、偏出中心或转向无改善就重新读文字。"""
+    def approach(self, marker, previous_turn=None):
+        """最多校正四次、累计前进 1.5 秒。轮廓丢失时返回最后一次转向，供下一次文字定位校正。"""
         log.info(f"对准觐见装置，起始横坐标 {marker}。")
         for _ in range(4):
             offset = marker - CENTER
             if abs(offset) <= TOLERANCE:
                 break
-            frame = self._rotate(round(max(-240, min(240, offset * .42))))
+            # 首次保守转向。仍在同侧且只缩短了不到一半时，根据实际位移估计下一次转幅。
+            gain = .42
+            if previous_turn and not self.cloud:
+                before, moved = previous_turn
+                if .5 < offset / before < 1:
+                    gain = min(.9, .82 * moved / (before - offset))
+            dx = round(max(-240, min(240, offset * gain)))
+            frame = self._rotate(dx)
             if frame is None:
                 return
-            marker = locate(frame)
-            if marker is None or abs(marker - CENTER) >= abs(offset):
+            marker = self.target(frame)
+            previous_turn = (offset, dx)
+            if marker is None:
+                return previous_turn
+            if abs(marker - CENTER) >= abs(offset):
                 return
         if abs(marker - CENTER) > TOLERANCE:
             return
-        for _ in range(10):
-            if not hold("w", .15):
+        # 先试走一小步，下一帧仍能对准时再加长步幅，减少反复起停。
+        # 云端画面有额外延迟，保留原来的短步和等待。
+        steps = (.15,) * 10 if self.cloud else (.15, .45, .45, .45)
+        for seconds in steps:
+            if not hold("w", seconds):
                 raise Intervention("未能向觐见装置前进，已停止寻路。")
             if self.cloud:
                 sleep(.2)
             frame = self._next()
             if frame is None:
                 return
-            marker = locate(frame)
+            marker = self.target(frame)
             if marker is None or abs(marker - CENTER) > TOLERANCE:
                 return
 

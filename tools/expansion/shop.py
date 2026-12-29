@@ -14,8 +14,12 @@ REST_BALANCE = (1700, 34, 1830, 95)
 REST_OPTIONS = (("购买1个奇物", 120), ("购买1个1星祝福", 80), ("强化2个随机祝福", 180))
 
 
+def can_spend(target):
+    return "保留宇宙碎片" not in target and "已毁的信用点帝国" not in target
+
+
 def enabled(level, target):
-    return level in (4, 5) and "保留宇宙碎片" not in target and "已毁的信用点帝国" not in target
+    return level in (4, 5) and can_spend(target)
 
 
 def rest_menu(frame):

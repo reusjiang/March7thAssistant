@@ -3,7 +3,7 @@
 from unittest.mock import Mock, call
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from tasks.weekly import unknowable_ui as ui
 from tools.expansion import rooms
@@ -18,7 +18,7 @@ def make(*labels):
 @pytest.fixture
 def inputs(monkeypatch):
     inputs = Mock()
-    for name in ("attack", "hold", "key", "click", "observe", "sleep", "turn_left"):
+    for name in ("attack", "hold", "key", "click", "observe", "sleep", "turn", "turn_left"):
         monkeypatch.setattr(rooms, name, getattr(inputs, name))
     monkeypatch.setattr(rooms, "_hotkey", lambda _, default: default)
     monkeypatch.setattr(ui, "portal_targets", lambda *args, **kwargs: ())
@@ -35,6 +35,15 @@ def test_prioritizes_uncollected_even_over_path(title, inputs):
     inputs.observe.return_value = frame
     assert rooms.step(frame, "黄金与机械", {"path": "巡猎"})
     assert inputs.click.call_args_list == [call(1436, 458), call(1699, 966)]
+
+
+def test_formation_task_prioritizes_matching_path_over_new_blessing(inputs):
+    view = make(("选择祝福", 151, 80), ("体验：丢失的记忆", 552, 491), ("云镝逐步离", 1368, 490),
+                ("「记忆」", 552, 744), ("「丰饶」", 960, 744), ("「巡猎」", 1368, 744),
+                ("未收录", 552, 326), ("确认", 1700, 972))
+    inputs.observe.return_value = view
+    assert rooms.step(view, "寰宇蝗灾", {"path": "巡猎", "target": "累计获得4个回响构音"})
+    assert inputs.click.call_args_list == [call(1368, 458), call(1700, 972)]
 
 
 def test_selects_path_then_rechecks_confirmation(inputs):
@@ -195,6 +204,20 @@ def test_old_relic_cards_have_no_colored_bands(inputs):
     assert inputs.click.call_args_list == [call(1430, 458), call(1672, 972)]
 
 
+@pytest.mark.parametrize("x,rotation", [(91, -240), (185, 240)])
+def test_swarm_turns_toward_single_side_enemy_despite_red_specks(inputs, x, rotation):
+    view = make(("战斗", 80, 28), ("状态效果", 1816, 244))
+    view.image.paste("cyan", (125, 104, 155, 132))
+    view.image.paste("red", (x, 153, x+7, 159))
+    view.image.paste("red", (x, 136, x+1, 139))
+    assert rooms.step(view, "寰宇蝗灾", {"enemy_scan": 1})
+    inputs.turn.assert_called_once_with(rotation)
+    inputs.hold.assert_not_called()
+    inputs.attack.assert_not_called()
+    view.image.paste("red", (100, 188, 107, 194))
+    assert rooms._enemy_direction(ui.Frame(view.image, view.labels), ignore_trail=True) is None
+
+
 def test_locked_enemy_walks_before_attack_and_rechecks_after_transition(inputs):
     frame = make(("战斗", 80, 28), ("战斗", 81, 28), ("状态效果", 1816, 244), ("等级78裂界造物", 961, 60))
     inputs.observe.return_value = frame
@@ -248,6 +271,34 @@ def test_swarm_trade_only_opens_one_unambiguous_merchant(inputs, kind):
     inputs.key.assert_called_once_with("f")
 
 
+def test_trade_leaves_screwllum_only_after_shop_with_visible_exit(inputs, monkeypatch):
+    labels = (("交易", 80, 28), ("状态效果", 1811, 244), ("螺丝咕姆", 1266, 614), ("F", 1090, 612))
+    goal = {"shop_visited": True, "leaving_shop": True}
+    locate = Mock(side_effect=[None, 1500, 1146, 1146])
+    monkeypatch.setattr(rooms.audience, "locate", locate)
+    assert not rooms.step(make(*labels, ("下载装置", 1266, 677)), "寰宇蝗灾", goal)
+    assert not rooms.step(make(*labels), "黄金与机械", goal)
+    assert not rooms.step(make(*labels), "寰宇蝗灾", goal)
+    assert not rooms.step(make(*labels), "寰宇蝗灾", goal)
+    assert rooms.step(make(*labels), "寰宇蝗灾", goal)
+    assert rooms.step(make(*labels), "寰宇蝗灾", goal)
+    assert not rooms.step(make(*labels), "寰宇蝗灾", goal)
+    assert inputs.hold.call_args_list == [call("w", .85)] * 2
+    inputs.key.assert_not_called()
+
+
+@pytest.mark.parametrize("title", ["休整", "·休整", "，休整"])
+def test_swarm_rest_can_pass_download_after_four_shop_steps(inputs, title):
+    labels = ((title, 80, 28), ("状态效果", 1811, 244), ("F", 1090, 612), ("下载装置", 1266, 613))
+    goal = {"shop_enabled": True, "shop_steps": 4}
+    for _ in range(4):
+        assert rooms.step(make(*labels), "寰宇蝗灾", goal)
+    assert not rooms.step(make(*labels), "寰宇蝗灾", goal)
+    assert not rooms.step(make(*labels), "寰宇蝗灾", {"shop_enabled": True, "shop_steps": 10})
+    assert inputs.hold.call_args_list == [call("w", .93)] * 4
+    inputs.key.assert_not_called()
+
+
 def test_rest_merchant_can_appear_while_walking_to_exit(inputs, monkeypatch):
     view = make(("休整", 80, 28), ("状态效果", 1811, 244), ("觐见装置", 915, 330))
     merchant = Mock(side_effect=[None, None, 1390])
@@ -257,6 +308,20 @@ def test_rest_merchant_can_appear_while_walking_to_exit(inputs, monkeypatch):
         assert rooms.step(view, "寰宇蝗灾", goal)
     assert inputs.hold.call_args_list == [call("w", .5), call("w", .5), call("d", .63)]
     inputs.key.assert_not_called()
+
+
+def test_rest_merchant_alternating_sides_advances_then_rechecks_prompt(inputs, monkeypatch):
+    labels = (("·休整", 80, 28), ("状态效果", 1811, 244))
+    merchant = Mock(side_effect=[720, 735, 1157])
+    monkeypatch.setattr(rooms, "_merchant_x", merchant)
+    goal = {"shop_enabled": True}
+    for _ in range(3):
+        assert rooms.step(make(*labels), "寰宇蝗灾", goal)
+    assert inputs.hold.call_args_list == [call("a", .36), call("a", .36), call("w", .5)]
+    assert goal["shop_steps"] == 3
+    assert rooms.step(make(*labels, ("F", 1090, 612), ("黑塔", 1266, 613)), "寰宇蝗灾", goal)
+    inputs.key.assert_called_once_with("f")
+    assert merchant.call_count == 3
 
 
 @pytest.mark.parametrize("kind,limit", [("休整", 4), ("交易", 2)])
@@ -270,6 +335,19 @@ def test_missing_merchant_does_not_delay_departure(inputs, monkeypatch, kind, li
     assert merchant.call_count == limit
     assert inputs.hold.call_args_list == [call("w", .5)] * 6
     inputs.key.assert_not_called()
+
+
+def test_swarm_blank_finds_event_before_device_and_leaves_when_gone(inputs, monkeypatch):
+    view = make(("空白", 80, 28), ("状态效果", 1811, 244), ("觐见装置", 915, 345))
+    event = Mock(side_effect=[1510, None])
+    monkeypatch.setattr(rooms, "_event_x", event)
+    goal = {}
+    assert rooms.step(view, "寰宇蝗灾", goal)
+    assert rooms.step(view, "寰宇蝗灾", goal)
+    assert inputs.hold.call_args_list == [call("d", .4), call("w", .5)]
+    inputs.key.assert_not_called()
+    assert rooms.step(view, "黄金与机械", {})
+    assert event.call_count == 2
 
 
 def test_spend_only_recognized_run_fragments(inputs):
@@ -510,7 +588,7 @@ def test_rest_area_can_pass_but_not_activate_downloader(inputs):
     inputs.key.assert_not_called()
 
 
-@pytest.mark.parametrize("positions", [(388, 599), (304, 496, 676), (222, 392, 575, 767)])
+@pytest.mark.parametrize("positions", [(494,), (388, 599), (304, 496, 676), (222, 392, 575, 767)])
 def test_swarm_chapter_options_require_paired_descriptions(inputs, positions):
     labels = [("寰宇蝗灾", 143, 52), ("事件", 128, 80), ("查看已有祝福", 1578, 65), ("秘闻", 210, 895)]
     labels.extend(("叙述", 1510, y) for y in positions)
@@ -540,6 +618,41 @@ def test_swarm_chapter_incomplete_four_options_are_not_a_pair(inputs, missing):
     inputs.click.assert_not_called()
 
 
+def gap_with_diamond(x, y=348, *, core="white"):
+    view = make(("命途狭间", 110, 28), ("状态效果", 1811, 244))
+    draw = ImageDraw.Draw(view.image)
+    draw.rectangle((40, 296, 1599, 395), fill="#56545c")
+    draw.polygon([(x, y-26), (x+26, y), (x, y+26), (x-26, y)],
+                 fill="#201e22", outline="#efd698", width=4)
+    draw.ellipse((x-6, y-6, x+6, y+6), fill=core)
+    return view
+
+
+@pytest.mark.parametrize("x,action", [(256, call.turn(-262)), (1360, call.turn(200)), (820, call.hold("w", .83))])
+def test_gap_diamond_guides_movement_before_apparent_gate(inputs, x, action):
+    view = gap_with_diamond(x)
+    view.image.paste("white", (910, 354, 1010, 569))
+    assert rooms.step(view, rooms.SWARM, {})
+    assert inputs.mock_calls == [action]
+
+
+def test_gap_diamond_requires_white_core_at_marker_height():
+    assert rooms._gap_diamond(gap_with_diamond(560, core="#d69510")) is None
+    assert rooms._gap_diamond(gap_with_diamond(560, y=366)) is None
+
+
+def test_gap_diamond_stops_if_no_prompt_and_yields_to_audience(inputs):
+    goal = {"exit_gap_approach": 13}
+    view = gap_with_diamond(960)
+    assert rooms.step(view, rooms.SWARM, goal)
+    with pytest.raises(rooms.Intervention, match="觐见"):
+        rooms.step(view, rooms.SWARM, goal)
+    prompt = make(("命途狭间", 110, 28), ("状态效果", 1811, 244), ("F", 1090, 612), ("觐见", 1266, 613))
+    assert rooms.step(prompt, rooms.SWARM, goal)
+    assert goal["exit_gap_leaving"] and "exit_gap_approach" not in goal
+    assert inputs.mock_calls == [call.hold("w", .83), call.key("f")]
+
+
 @pytest.mark.parametrize("x,move,duration", [(200, "a", 1.4), (970, "w", .65), (1390, "d", 1.0)])
 def test_swarm_path_gap_approaches_single_light(inputs, x, move, duration):
     view = make(("命途狭间", 110, 28), ("状态效果", 1811, 244))
@@ -557,6 +670,41 @@ def test_swarm_path_gap_prefers_open_gate_over_small_light(inputs, x, move):
     assert inputs.mock_calls == [call.hold(move, .65)]
 
 
+@pytest.mark.parametrize("x,move,seconds", [(1100, "d", 140/510), (740, "a", 220/510), (990, "w", .65)])
+def test_swarm_open_gate_reduces_overshoot_and_ignores_background_light(inputs, x, move, seconds):
+    view = make(("命途狭间", 110, 28), ("状态效果", 1811, 244))
+    view.image.paste("white", (x-74, 150, x+74, 539))
+    view.image.paste("white", (378, 338, 396, 352))
+    assert rooms.step(view, "寰宇蝗灾", {})
+    inputs.hold.assert_called_once_with(move, seconds)
+
+
+def test_swarm_gap_turns_only_when_sidestep_did_not_help(inputs):
+    def light(x):
+        view = make(("命途狭间", 110, 28), ("状态效果", 1811, 244))
+        view.image.paste("white", (x-10, 340, x+10, 350))
+        return view
+
+    goal = {}
+    for x in (650, 732, 726, 945):
+        assert rooms.step(light(x), "寰宇蝗灾", goal)
+    assert inputs.mock_calls == [call.hold("a", 310/430), call.hold("a", 228/430),
+                                 call.turn(-192), call.hold("w", .65)]
+    assert "exit_gap_turns" not in goal
+
+
+def test_swarm_gap_stops_after_two_failed_corrections(inputs):
+    view = make(("命途狭间", 110, 28), ("状态效果", 1811, 244))
+    view.image.paste("white", (1180, 340, 1200, 350))
+    goal = {}
+    for _ in range(5):
+        assert rooms.step(view, "寰宇蝗灾", goal)
+    with pytest.raises(rooms.Intervention, match="光点"):
+        rooms.step(view, "寰宇蝗灾", goal)
+    assert inputs.turn.call_args_list == [call(189)] * 2
+    inputs.key.assert_not_called()
+
+
 @pytest.mark.parametrize("choice", ["觐见", "离开"])
 def test_swarm_path_gap_prompt_must_be_unambiguous_and_in_correct_area(inputs, choice):
     prompt = (("状态效果", 1811, 244), ("F", 1090, 612), (choice, 1266, 613))
@@ -564,3 +712,33 @@ def test_swarm_path_gap_prompt_must_be_unambiguous_and_in_correct_area(inputs, c
     assert not rooms.step(make(("命途狭间", 110, 28), *prompt, ("事件", 1266, 667)), "寰宇蝗灾", {})
     assert rooms.step(make(("命途狭间", 110, 28), *prompt), "寰宇蝗灾", {})
     assert inputs.mock_calls == [call.key("f")]
+
+
+def test_after_audience_turn_past_white_hair_until_gate_appears(inputs):
+    hud = (("命途狭间", 110, 28), ("状态效果", 1811, 244))
+    goal = {}
+    assert rooms.step(make(*hud, ("F", 1090, 612), ("觐见", 1266, 613)), rooms.SWARM, goal)
+    hidden = make(*hud)
+    hidden.image.paste("white", (904, 372, 1016, 570))
+    assert rooms.step(hidden, rooms.SWARM, goal)
+    inputs.turn.assert_called_once_with(-228)
+    inputs.hold.assert_not_called()
+    side = make(*hud)
+    side.image.paste("white", (330, 135, 374, 458))
+    assert rooms.step(side, rooms.SWARM, goal)
+    inputs.turn.assert_called_with(-225)
+    front = make(*hud)
+    for x in (840, 1040):
+        front.image.paste("white", (x, 180, x+35, 466))
+    assert rooms.step(front, rooms.SWARM, goal)
+    inputs.hold.assert_called_once_with("w", .45)
+    assert rooms.step(make(*hud, ("F", 1090, 612), ("离开", 1266, 613)), rooms.SWARM, goal)
+    assert not goal["exit_gap_leaving"]
+    assert inputs.key.call_args_list == [call("f"), call("f")]
+
+
+def test_gap_scan_has_an_upper_limit(inputs):
+    goal = {"exit_gap_leaving": True, "exit_gap_scan": 22}
+    with pytest.raises(rooms.Intervention, match="传送门"):
+        rooms.step(make(("命途狭间", 110, 28), ("状态效果", 1811, 244)), rooms.SWARM, goal)
+    assert not inputs.mock_calls

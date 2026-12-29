@@ -11,6 +11,8 @@ import cv2
 import numpy as np
 
 from utils.data_files import atomic_json
+from . import chapters
+from .chapters import CHAPTERS
 
 
 GOLD = "黄金与机械"
@@ -30,9 +32,6 @@ SECTIONS = {
 TOTALS = {"首通": {5}, "秘闻": {28}, "章节": {13, 14}, "测试": {12}, "命途测试": {9},
           "初级难题": {12}, "进阶难题": {13}, "行者之道": {24, 31}, "远行": {10}}
 GROUPS = ("信标", "区域", "知识", "异质")
-# 章节收集奖励中的 13 个章节，另有独立的「收集全部章节」奖励。
-CHAPTERS = ("序", *(path + "I" for path in PATHS),
-            *(path + "II" for path in ("存护", "记忆", "毁灭", "欢愉", "丰饶")))
 # 节点名称 → 最低目标难度、推荐命途、供选路和事件处理读取的目标。
 TRAIL_PLANS = {
     "克里珀信仰虚构危机": (1, "存护", "累计获得宇宙碎片"),
@@ -45,16 +44,47 @@ TRAIL_PLANS = {
     "三个启示": (2, "记忆", "前往交易和奖励区域收集奇物"),
     "阿哈失控论启蒙": (3, "欢愉", "触发突发事件"),
     "双重位面转换器": (3, "", "通关第三位面"),
+    "化身闪鳞之彩": (3, "", "同局获得2次回响交错，累计2局"),
+    "忆泡泄露大灾变": (3, "", "累计获得4个回响构音"),
+    "阅读星球的赎罪史": (3, "毁灭", "连续进入3个战斗、战斗·虫群或精英区域，累计4次"),
     "路易斯弗莱明的皮靴": (3, "记忆", "前往交易区域"),
     "快乐二次争夺战": (4, "巡猎", "优先不同类型的扑满区域"),
     "假面文艺复兴": (4, "巡猎", "连续进入不同类型区域"),
-    "鲁珀特三世在路上": (4, "巡猎", "在倒计时为零时进入首领区域"),
+    "鲁珀特三世正在路上": (4, "巡猎", "在倒计时为零时进入首领区域"),
     "厨师游侠制药纪": (4, "丰饶", "满生命通过区域"),
     "已毁的信用点帝国": (4, "存护", "保留宇宙碎片到首领区域"),
     "洒满星屑的虫蝶展览": (4, "虚无", "优先空白区域"),
     "混沌灵感的模特": (4, "存护", "累计获得宇宙碎片"),
     "已被透支的未来": (4, "毁灭", "提高扰动等级并通关"),
     "有机情绪大发展时代": (5, "", "轮换三种命途通关难度Ⅴ"),
+}
+# 只用于在已开放的任务中挑选能补齐缺口的节点。奖励以游戏实际点数为准。
+# https://www.hoyolab.com/article/25477443
+TRAIL_REWARDS = {
+    "克里珀信仰虚构危机": {"存护": 1, "虚无": 2},
+    "生物学大爆炸": {"巡猎": 2, "丰饶": 2},
+    "银河最高消费记录": {"记忆": 2, "毁灭": 2},
+    "宇宙末日倒计时": {"丰饶": 1, "虚无": 3},
+    "交易所的守望者": {"存护": 2, "记忆": 1},
+    "反有机方程研究学潮": {"毁灭": 2, "欢愉": 2},
+    "扑满大量争夺战": {"巡猎": 1, "欢愉": 1},
+    "三个启示": {"欢愉": 1, "丰饶": 4},
+    "黑网大探险烁金风潮": {"虚无": 1, "巡猎": 3},
+    "阿哈失控论启蒙": {"毁灭": 3, "存护": 2},
+    "双重位面转换器": {"欢愉": 2, "记忆": 1},
+    "化身闪鳞之彩": {"巡猎": 1, "记忆": 4},
+    "忆泡泄露大灾变": {"巡猎": 1, "记忆": 2},
+    "阅读星球的赎罪史": {"毁灭": 4, "记忆": 4},
+    "路易斯弗莱明的皮靴": {"存护": 5, "记忆": 1},
+    "快乐二次争夺战": {"巡猎": 2, "欢愉": 2},
+    "假面文艺复兴": {"记忆": 1, "欢愉": 4},
+    "鲁珀特三世正在路上": {"丰饶": 2, "虚无": 5},
+    "厨师游侠制药纪": {"丰饶": 2, "巡猎": 2},
+    "已毁的信用点帝国": {"毁灭": 3, "存护": 5},
+    "洒满星屑的虫蝶展览": {"虚无": 1, "巡猎": 4},
+    "混沌灵感的模特": {"存护": 1, "虚无": 4},
+    "已被透支的未来": {"欢愉": 1, "丰饶": 5},
+    "有机情绪大发展时代": {"毁灭": 2, "欢愉": 3},
 }
 ALIASES = {
     "首通": ("首次通关", "首次通关奖励", "首通奖励", "难度奖励"),
@@ -161,10 +191,8 @@ def chapter_rows(frame):
         text = _clean(label.text)
         if text == "收集全部章节":
             yield "全部", label.point[1]
-        elif text.startswith("收集章节"):
-            name = text[4:].replace("1", "I").replace("2", "II")
-            if name in CHAPTERS:
-                yield name, label.point[1]
+        elif text.startswith("收集章节") and (name := chapters.chapter_name(label.text)):
+            yield name, label.point[1]
 
 
 def trail_nodes(frame):
@@ -176,10 +204,13 @@ def trail_nodes(frame):
         if not re.fullmatch(r"[\u4e00-\u9fff]{4,17}", name) or name in ("已完成", "进行中", "未解锁"):
             continue
         x, y = label.point
-        status = frame.find("已完成", "进行中", "可领取", "领取奖励", "待领取", "已领取",
-                            area=(x - 58, y + 23, x + 58, y + 60))
+        area = (x - 58, y + 23, x + 58, y + 60)
+        status = frame.find("已完成", "进行中", "可领取", "领取奖励", "待领取", "已领取", area=area)
         if status:
             yield name, label.point, _clean(status.text)
+        elif any(re.fullmatch(r"[√<《(1]*进行中[>》)]*", _clean(s.text)) for s in frame.texts(area)):
+            # 动画两侧的箭头可能和橙色状态一起被识别成「(<进行中)」。
+            yield name, label.point, "进行中"
 
 
 def trail_detail(frame):
@@ -194,7 +225,17 @@ def trail_detail(frame):
         return None
     rows = sorted((l.point[1], l.point[0], _clean(l.text)) for l in frame.texts((1130, 260, 1860, 458))
                   if l.text != "践行方式")
-    return names[0], "".join(t for _, _, t in rows)[:115]
+    # 践行方式、右对齐的进度数字、下方背景故事是三段不同的内容。
+    result = ""
+    for y, x, text in rows:
+        # 右侧进度条前的菱形有时会被 OCR 读成减号。
+        if x >= 1650 and (counter := re.fullmatch(r"[-−◆♦]?(\d+/\d+)", text)):
+            result += f"（{counter[1]}）"
+            break
+        if y >= 395:
+            break
+        result += text
+    return names[0], result[:115]
 
 
 def _side_counts(frame, groups=None):
@@ -264,6 +305,8 @@ class Ledger:
                          first_claims=[], cleared_levels=[], cleared=0, challenge=0, challenge_rows=[],
                          challenge_locked=False, trail="", journey={}, nodes={}, node_details={}, chapters={}, catalog={},
                          swarm_path_wins=[])
+        if mode == SWARM:
+            self.data.update(trail_points={}, locked_chapters=[], chapter_requirements={})
         if self.file and self.file.is_file():
             record = json.loads(self.file.read_text(encoding="utf-8"))
             if not isinstance(record, dict) or record.get("mode") != mode or record.get("uid") != self.uid:
@@ -332,14 +375,17 @@ class Ledger:
         if len(cleared) >= self.data["counts"].get("首通", [0])[0]:
             self._record("首通", [len(cleared), 5, set(receipts) == set(range(1, 6))])
 
-    def account_matches(self, frame):
+    def account_matches(self, frame, *, require_visible=False):
         if not self.file:
-            return True
+            return not require_visible
+        visible = False
         for label in frame.texts((0, 1000, 410, 1080)):
             if match := re.fullmatch(r"UID:?(\d{8,12})", _clean(label.text), re.I):
                 if match[1] != self.uid:
                     return False
-        return True  # 部分弹窗遮住 UID，由启动器核对登录状态。
+                visible = True
+        # 部分弹窗遮住 UID，正常流程由启动器核对登录状态。发生冲突后必须看到完整 UID。
+        return visible or not require_visible
 
     def observe(self, frame):
         """读取当前画面。已通关、已完成和已领取分别处理。"""
@@ -375,6 +421,7 @@ class Ledger:
 
         before = json.dumps(self.data, sort_keys=True)
         if self.mode == SWARM:
+            self.data["trail_points"].update(chapters.trail_points(frame))
             for name, _, status in trail_nodes(frame):
                 self.data["nodes"][name] = status
             if detail := trail_detail(frame):
@@ -450,16 +497,32 @@ class Ledger:
             self._save()
 
     def _read_chapters(self, frame):
+        locked = self.data["locked_chapters"]
         for name, y in chapter_rows(frame):
             area = (1308, y - 30, 1498, y + 30)
             if name == "全部":
                 for label in frame.texts(area):
                     if progress := _counter("章节", "章节" + _clean(label.text)):
                         self._record("章节", progress)
-            if frame.has("前往", "领取", "未解锁", area=area):
+            # 旧账本的 1 同时可能是待领奖。只凭「前往」或核实过的锁定详情安排解锁。
+            if frame.has("领取", "领取奖励", "可领取", area=area):
                 self._record_row("章节", "chapters", name, 1)
             elif frame.has("已领取", area=area) or _checkmark(frame, y, center=1405):
                 self._record_row("章节", "chapters", name, 0)
+            elif frame.has("前往", "未解锁", area=area):
+                self._record_locked(name)
+                continue
+            else:
+                continue
+            if name in locked:
+                locked.remove(name)
+
+    def _record_locked(self, name):
+        if self.data["chapters"].get(name) == 0:
+            return
+        self._record_row("章节", "chapters", name, 1)
+        if name in CHAPTERS and name not in self.data["locked_chapters"]:
+            self.data["locked_chapters"].append(name)
 
     def _read_test(self, frame, text, y):
         area = (1650, y - 40, 1860, y + 40)
@@ -554,6 +617,69 @@ class Ledger:
     def complete(self) -> bool:
         return bool(self.file and all(self._claimed(section) for section in SECTIONS[self.mode]))
 
+    def record_requirement(self, frame, name):
+        if self.mode != SWARM or not self.account_matches(frame):
+            return False
+        condition = chapters.requirement(frame, name)
+        if not condition:
+            return False
+        self._record_locked(name)
+        self.data["chapter_requirements"][name] = list(condition)
+        self._save()
+        return True
+
+    def chapter_targets(self):
+        """按缺口和位面排序。达标只表示可以尝试，解锁仍要回奖励列表确认。"""
+        if self.mode != SWARM or self._full("章节"):
+            return []
+        targets = []
+        for name in self.data["locked_chapters"]:
+            if name not in chapters.REQUIREMENTS or self.data["chapters"].get(name) != 1:
+                continue
+            points = self.data["trail_points"].get(name.rstrip("I"))
+            if points is None:
+                continue
+            needed, plane = self.data["chapter_requirements"].get(name, chapters.REQUIREMENTS[name])
+            targets.append((max(0, needed - points), plane, name, points, needed))
+        return sorted(targets)
+
+    def _chapter_goal(self, active, path):
+        if self._full("章节"):
+            return None
+        if "序" in self.data["locked_chapters"]:
+            return 1, path, "章节「序」，" + chapters.PROLOGUE
+        targets = self.chapter_targets()
+        if not targets:
+            return None
+        gap, plane, name, points, needed = targets[0]
+        if not gap:
+            # 按难度Ⅰ直达所需位面，不强制出战命途，也不据此修改领奖记录。
+            return 1, path, f"章节「{name}」，行迹{points}/{needed}已达标，通关第{'一二三'[plane-1]}位面后核对"
+
+        if not active or self._full("行者之道"):
+            # 仅剩手动挑战或尚未读到常规节点时，沿途积累隐藏节点的抉择。
+            # 仍然只看下次总览实读到的点数，绝不把出战或选择次数折算为行迹。
+            preferred = name.rstrip("I")
+            return 1, preferred, f"章节「{name}」还差{gap}点，优先在事件中积累「{preferred}」命途抉择"
+        # 先找能一次补足点数的任务，缺少直接奖励时继续推进前置节点。
+        options = []
+        for gap, plane, name, points, needed in targets:
+            for node in active:
+                reward = TRAIL_REWARDS.get(node, {}).get(name.rstrip("I"), 0)
+                if reward:
+                    options.append((max(0, gap-reward), plane, gap, name, node))
+        if options:
+            _, _, gap, name, node = min(options)
+            purpose = f"章节「{name}」还差{gap}点"
+        else:
+            node = active[self.data["runs"] % len(active)]
+            purpose = "推进章节前置任务"
+        if node in ("扑满大量争夺战", "忆泡泄露大灾变") and {"扑满大量争夺战", "忆泡泄露大灾变"}.issubset(active):
+            return 3, "巡猎", f"{purpose}，行者之道，补回响构音和扑满信标，优先战斗区域"
+        level, preferred, plan = TRAIL_PLANS.get(node, (1, "", ""))
+        plan = self.data["node_details"].get(node) or plan
+        return _level(plan) or level, preferred or path, f"{purpose}，行者之道，{node}，{plan}"
+
     def goal(self) -> dict:
         runs, wins = self.data["runs"], self.data["wins"]
         path = PATHS[runs % len(PATHS)]
@@ -622,7 +748,9 @@ class Ledger:
             pending = [p for p in SWARM_PATHS if journey.get(p, 1)]
             # 以各档奖励实况为准。重复胜场和通关高难度都不能证明低难度已领奖。
             missing = [i for i in range(1, 6) if i not in self.data["first_claims"]]
-            if self.data.get("first_page_seen") and missing and not self._claimed("首通"):
+            if chapter := self._chapter_goal(active, path):
+                difficulty, path, target = chapter
+            elif self.data.get("first_page_seen") and missing and not self._claimed("首通"):
                 difficulty = missing[0]
                 path = "毁灭"
                 target = f"难度{difficulty}首通，优先走向首领"
@@ -663,7 +791,7 @@ class Ledger:
                 if journey.get("隐藏"):
                     difficulty, target = 1, f"隐藏行者之道，优先累计「{path}」的命途抉择"
                 else:
-                    target = f"行者之道，轮换「{path}」命途补觐见行迹"
+                    target = "行者之道，核对可推进的节点和行迹点数"
             elif not self._full("章节"):
                 difficulty, target = 1, "按觐见行迹要求通过位面，解锁章节"
             else:
@@ -695,4 +823,8 @@ class Ledger:
             else:
                 items.append(section + "未核实")
         prefix = "" if self.file else "未确认账号，进度仅本次有效。"
+        if targets := self.chapter_targets():
+            items.append("章节条件 " + "、".join(
+                f"{name} {points}/{needed} 点（第{'一二三'[plane-1]}位面）"
+                for _, plane, name, points, needed in targets))
         return f"{prefix}{self.mode}，已尝试 {self.data['runs']} 局。" + "，".join(items)

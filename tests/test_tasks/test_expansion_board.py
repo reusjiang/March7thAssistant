@@ -45,6 +45,22 @@ def test_moves_to_recommended_cognition_when_current_marker_outside_band():
         click.assert_called_once_with(1184, 325)
 
 
+@pytest.mark.parametrize("mode,target,kind,first", [
+    (board.SWARM, "扑满信标", "", (987, 546)),
+    (board.SWARM, "扑满信标", "冒险", (1044, 448)),
+    (board.SWARM, "收集图鉴", "", (1044, 448)),
+    (board.GOLD, "扑满信标", "", (1044, 448)),
+])
+def test_trotter_preview_only_for_swarm_beacon_goal(mode, target, kind, first, monkeypatch):
+    screen = frame(("选择移动目标", 884, 144), ("倒计时", 485, 174), ("当前所在区域", 1585, 887))
+    screen.image.paste(Image.fromarray(board._trotter_icons()[1]), (1007, 551))
+    monkeypatch.setattr(board, "_cells", lambda _: ((930, 449), [(987, 546), (1044, 448)]))
+    monkeypatch.setattr(board, "_kind", lambda _, x, y: kind if x == 987 else "虫群")
+    with patch.object(board, "click", return_value=True) as click:
+        assert board.step(screen, mode, {"target": target})
+        click.assert_called_once_with(*first)
+
+
 def test_camera_preview_and_other_modes_do_not_move():
     preview = frame(("地图", 210, 100), ("倒计时", 500, 200), ("当前选中", 1264, 860))
     entered = frame(("进入位面", 960, 876), ("疑问", 467, 487))
@@ -54,6 +70,64 @@ def test_camera_preview_and_other_modes_do_not_move():
         click.assert_not_called()
         assert board.step(entered, board.GOLD, {})
         click.assert_called_once_with(960, 876)
+
+
+@pytest.mark.parametrize("mode, target, wanted", [
+    (board.SWARM, "阅读星球的赎罪史", (987, 546)),
+    (board.GOLD, "阅读星球的赎罪史", (1044, 448)),
+    (board.SWARM, "事件图鉴", (1044, 448)),
+])
+def test_combat_streak_distinguishes_swarm_event(mode, target, wanted, monkeypatch):
+    screen = frame(("选择移动目标", 884, 144), ("倒计时", 485, 174), ("当前所在区域", 1585, 887))
+    draw = ImageDraw.Draw(screen.image)
+    draw.ellipse((970, 525, 1004, 558), fill="#ce77ff")
+    draw.arc((1030, 426, 1058, 451), 174, 450, fill="#ce77ff", width=6)
+    draw.rectangle((1041, 451, 1047, 458), fill="#ce77ff")
+    monkeypatch.setattr(board, "_cells", lambda _: ((930, 449), [(987, 546), (1044, 448)]))
+    monkeypatch.setattr(board, "_kind", lambda *_: "虫群")
+    with patch.object(board, "click", return_value=True) as click:
+        assert board.step(screen, mode, {"target": target})
+        click.assert_called_once_with(*wanted)
+
+
+def test_combat_streak_recognizes_elite_but_not_solid_white_marker():
+    screen = frame()
+    draw = ImageDraw.Draw(screen.image)
+    draw.line((948, 479, 972, 521), fill="white", width=10)
+    draw.line((972, 479, 948, 521), fill="white", width=10)
+    draw.rectangle((1100, 476, 1148, 524), fill="white")
+    assert board._combat_tile(screen, (960, 500), "")
+    assert not board._combat_tile(screen, (1124, 500), "")
+
+
+def test_streak_looks_ahead_without_clicking_distant_tiles(monkeypatch):
+    screen = movement(("当前所在区域", 1650, 905))
+    current = (1158, 448)
+    above, below = (1215, 349), (1215, 547)
+    battles = {above, below, (1329, 547), (1386, 646)}
+    monkeypatch.setattr(board, "_cells", lambda _: (current, [above, below]))
+    monkeypatch.setattr(board, "_kind", lambda _, x, y: "战斗" if (x, y) in battles else "事件")
+    with patch.object(board, "click", return_value=True) as click:
+        assert board.step(screen, board.SWARM, {"target": "阅读星球的赎罪史"})
+        click.assert_called_once_with(*below)
+
+
+@pytest.mark.parametrize("mode,target,wanted", [
+    (board.SWARM, "寻找扑满信标", (1100, 351)),
+    (board.SWARM, "前往交易区域", (1100, 351)),
+    (board.SWARM, "收集图鉴", (1100, 546)),
+    (board.GOLD, "寻找扑满信标", (1100, 546)),
+])
+def test_event_fork_looks_ahead_to_target_without_clicking_distant_cell(monkeypatch, mode, target, wanted):
+    screen = movement(("当前所在区域", 1650, 905))
+    above, below = (1100, 351), (1100, 546)
+    tiles = {above: "事件", below: "事件", (1157, 252): "战斗", (1214, 351): "交易", (1214, 546): "冒险"}
+    monkeypatch.setattr(board, "_cells", lambda _: ((1044, 449), [above, below]))
+    monkeypatch.setattr(board, "_kind", lambda _, x, y: tiles.get((x, y), ""))
+    monkeypatch.setattr(board, "_trotter", lambda _, pt: "祝福扑满" if pt == (1157, 252) else "")
+    with patch.object(board, "click", return_value=True) as click:
+        assert board.step(screen, mode, {"target": target})
+        click.assert_called_once_with(*wanted)
 
 
 def test_movement_confirmation_requires_selection_in_move_phase():
@@ -71,6 +145,31 @@ def test_movement_confirmation_requires_selection_in_move_phase():
 
 def movement(*labels):
     return frame(("选择移动目标", 884, 144), ("倒计时", 485, 174), ("当前选中", 1620, 878), *labels)
+
+
+@pytest.mark.parametrize("previous,expected", [
+    ("奇物扑满", (987, 546)),
+    ("祝福扑满", (1044, 448)),
+])
+def test_prefer_other_trotter_in_same_plane(monkeypatch, previous, expected):
+    goal = {"target": "优先不同类型的扑满区域"}
+    preview = movement((f"战斗·虫群（{previous}）", 1650, 905), ("确认移动", 1686, 984))
+    screen = movement(("当前所在区域", 1650, 905))
+    mask = Image.fromarray(board._trotter_icons()[1])
+    for x, y, color in [(987, 546, "#67eaff"), (1044, 448, "#ffe9aa")]:
+        screen.image.paste(color, (x+19, y+5, x+47, y+33), mask)
+    monkeypatch.setattr(board, "_cells", lambda _: ((930, 449), [(987, 546), (1044, 448)]))
+    monkeypatch.setattr(board, "_kind", lambda *_: "战斗")
+    with patch.object(board, "click", return_value=False) as click:
+        assert not board.step(preview, board.SWARM, goal)
+        assert "_last_trotter" not in goal
+        click.return_value = True
+        assert board.step(preview, board.SWARM, goal)
+        assert board.step(screen, board.SWARM, goal)
+        click.assert_called_with(*expected)
+        assert board.step(frame(("进入位面", 960, 876)), board.SWARM, goal)
+        assert board.step(screen, board.SWARM, goal)
+        click.assert_called_with(1044, 448)
 
 
 @pytest.mark.parametrize("mode", [board.GOLD, board.SWARM])
@@ -168,6 +267,15 @@ def test_reward_chest_and_boss_background_tolerate_center_offsets():
     for delta in (-3, 0, 3):
         assert board._kind(screen, 1200, 500+delta) == "奖励"
         assert board._kind(screen, 1340+delta, 500) == "首领"
+
+
+def test_adventure_thumbsticks_are_not_a_chest_seam():
+    screen = frame()
+    draw = ImageDraw.Draw(screen.image)
+    draw.rounded_rectangle((1178, 484, 1222, 516), radius=6, fill="#f3deab")
+    for x in (1188, 1212):
+        draw.ellipse((x-5, 493, x+5, 505), fill="black")
+    assert board._kind(screen, 1200, 500) == "冒险"
 
 
 def test_shop_is_preferred_only_for_specific_goals():

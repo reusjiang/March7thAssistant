@@ -83,9 +83,11 @@ def _kind(frame, x, y):
     if 8 <= hue <= 33 and sat > 30:
         # 宝箱的盖和底是两条宽横线，六边形定位偏差几像素不影响识别。
         metal = (red > 145) & (red > green+5) & (green > blue+10)
-        bars = np.where(metal.sum(axis=1) >= 30)[0]
-        # 冒险手柄也可能很宽，宝箱的上盖和底座之间还应留有间隔。
-        chest = len(bars) >= 4 and np.ptp(bars) >= 15 and np.any(np.diff(bars) >= 4)
+        widths = metal.sum(axis=1)
+        bars = np.where(widths >= 30)[0]
+        # 手柄按钮的孔也会把宽横线分开，但不会像宝箱的接缝那样横贯整个图标。
+        chest = (len(bars) >= 4 and np.ptp(bars) >= 15
+                 and np.count_nonzero(widths[bars[0]:bars[-1]] <= 15) >= 2)
         return "奖励" if chest else "冒险"
     if 130 <= hue <= 155 and sat > 60:
         return "虫群"
@@ -116,6 +118,107 @@ def _recommendation(frame, area):
     return None
 
 
+@lru_cache(maxsize=1)
+def _trotter_icons():
+    # 两种扑满信标形状相同，颜色不同。只比对右下角小六边形里的白色轮廓。
+    mark = np.zeros((28, 28), np.uint8)
+    cv2.fillPoly(mark, [np.int32([(3, 6), (7, 5), (17, 2), (24, 2), (19, 10), (12, 7), (6, 6)]),
+                        np.int32([(3, 7), (13, 11), (19, 16), (22, 15), (21, 12), (25, 14),
+                                  (22, 24), (19, 22), (10, 22), (8, 24), (5, 18)])], 255)
+    return tuple(cv2.resize(mark, None, fx=s, fy=s) for s in (.85, 1, 1.15, 1.3))
+
+
+def _trotter(frame, point):
+    x, y = point
+    patch = frame.crop((x+6, y-4, x+52, y+43))
+    gray = cv2.cvtColor(patch, cv2.COLOR_RGB2GRAY)
+    for icon in _trotter_icons():
+        _, score, _, (left, top) = cv2.minMaxLoc(cv2.matchTemplate(gray, icon, cv2.TM_CCOEFF_NORMED))
+        if score < .74:
+            continue
+        # 只在扑满轮廓内分辨青色和金色，避免把格子的高亮边框当作信标。
+        h, w = icon.shape
+        r, g, b = patch[top:top+h, left:left+w][icon > 128].astype(np.int16).T
+        if np.mean((b > r+32) & (g > r+24) & (g > 96)) > .45:
+            return "祝福扑满"
+        if np.mean((r > b+15) & (g > b+6) & (r > 111)) > .45:
+            return "奇物扑满"
+        return "扑满"
+    return ""
+
+
+def _combat_tile(frame, point, kind):
+    """「阅读星球的赎罪史」只认战斗、战斗·虫群和精英。用于排序，仍需复核移动预览。"""
+    if kind in ("战斗", "精英", "战斗·虫群"):
+        return True
+    if kind not in ("", "虫群"):
+        return False
+    x, y = point
+    r, g, b = frame.crop((x-24, y-24, x+24, y+24)).transpose(2, 0, 1)
+    if kind == "虫群":
+        # 同为紫色，虫首的上半部是实心的，事件的问号中空。
+        purple = (r > 150) & (g > 70) & (b > 155)
+        return np.count_nonzero(purple[9:26, 13:34]) >= 245
+    # 交叉双剑比单剑和问号宽，剑刃下半部的两侧留空。
+    white = (r > 140) & (g > 135) & (b > 155)
+    return (white.sum() >= 660 and white[8:42, 9:39].sum() >= 450
+            and white[24:38, :8].sum() < 30 and white[24:38, -8:].sum() < 30)
+
+
+def _cell_pitch(current, kinds):
+    cx, cy = current
+    distance = min((np.hypot(x-cx, y-cy) for x, y in kinds), default=0)
+    # 两种缩放下相邻格的中心距约为 95 或 114。传送目标太远时只判断眼前这一格。
+    return 114 if 108 <= distance <= 120 else 95 if 89 <= distance <= 101 else 0
+
+
+def _next_cells(x, y, pitch):
+    if pitch:
+        dy = round(.866 * pitch)
+        for pt in ((x+pitch, y), (x+pitch//2, y-dy), (x+pitch//2, y+dy)):
+            if 590 <= pt[0] <= 1850 and 128 <= pt[1] <= 840:
+                yield pt
+
+
+def _combat_run(frame, current, kinds):
+    """预估连续三场的走法。后续格只用于排序，每次实际移动都另读高亮和预览。"""
+    pitch = _cell_pitch(current, kinds)
+
+    @lru_cache(maxsize=None)
+    def count(x, y, left):
+        if not (590 <= x <= 1850 and 128 <= y <= 840):
+            return 0
+        kind = kinds[x, y] if (x, y) in kinds else _kind(frame, x, y)
+        if not _combat_tile(frame, (x, y), kind):
+            return 0
+        if left == 1 or not pitch:
+            return 1
+        return 1 + max((count(*pt, left-1) for pt in _next_cells(x, y, pitch)), default=0)
+
+    return {pt: count(*pt, 3) for pt in kinds}
+
+
+def _branches(frame, current, kinds, target):
+    """同类岔路优先走向下一步可见的目标。巡猎信标会移动，只作参考。"""
+    if "扑满" not in target and "交易" not in target:
+        return {}
+    pitch = _cell_pitch(current, kinds)
+    repeated = {k for k in set(kinds.values()) - {"冒险", ""} if list(kinds.values()).count(k) >= 2}
+    scores = {}
+    for pt, kind in kinds.items():
+        if kind not in repeated:
+            continue
+        for next_pt in _next_cells(*pt, pitch):
+            if any(abs(x-next_pt[0]) <= 6 and abs(y-next_pt[1]) <= 6 for x, y in kinds):
+                continue
+            tile = _kind(frame, *next_pt)
+            if tile != "冒险" and (("交易" in target and tile == "交易")
+                                 or ("扑满" in target and _trotter(frame, next_pt))):
+                scores[pt] = 60
+                break
+    return scores
+
+
 def _score(frame, point, goal, direction, kind=None):
     x, y = point
     if kind is None:
@@ -143,6 +246,7 @@ def _score(frame, point, goal, direction, kind=None):
 
 def _movement(frame, mode, goal):
     """先筛图标，再核实预览。选中后金框会移到目标格，不能用它重新推算前方。"""
+    target = goal.get("target", "") if mode == SWARM else ""
     confirm = frame.find("确认移动", "确定移动", area=BUTTON)
     preview = confirm and not frame.has("当前所在区域", "未选择", area=SELECTION)
     if preview:
@@ -150,7 +254,13 @@ def _movement(frame, mode, goal):
         if name and name != "冒险":
             goal.pop("_alternatives", None)
             goal.pop("_blocked_moves", None)
-            return click(*confirm.point)
+            sent = click(*confirm.point)
+            if sent and "扑满" in target:
+                # 仅作本位面寻路偏好，任务完成与否由游戏结算页判定。
+                for beacon in ("祝福扑满", "奇物扑满"):
+                    if beacon in name:
+                        goal["_last_trotter"] = beacon
+            return sent
         if not name:
             # 转场或漏字时等下一帧，不以按钮亮起代替目的地识别。
             return False
@@ -170,8 +280,18 @@ def _movement(frame, mode, goal):
         direction = _recommendation(frame, (680, 105, 1825, 285)) if mode == GOLD else None
         kinds = {pt: _kind(frame, *pt) for pt in forward}
         # 未知图标只允许点开预览，确认时必须读出明确的非冒险区域名。
+        beacons = {}
+        if "扑满" in target:
+            last = goal.get("_last_trotter")
+            for pt in forward:
+                if beacon := _trotter(frame, pt):
+                    beacons[pt] = 2 if last and beacon not in (last, "扑满") else 1
+        streak = _combat_run(frame, current, kinds) if "阅读星球的赎罪史" in target else {}
+        branches = {} if beacons else _branches(frame, current, kinds, target)
         options = sorted((pt for pt in forward if kinds[pt] != "冒险"),
-                         key=lambda pt: (bool(kinds[pt]), _score(frame, pt, goal, direction, kinds[pt])),
+                         key=lambda pt: (streak.get(pt, 0), -pt[0] if streak.get(pt) else 0,
+                                         beacons.get(pt, 0), bool(kinds[pt]),
+                                         _score(frame, pt, goal, direction, kinds[pt]) + branches.get(pt, 0)),
                          reverse=True)
     if not options:
         goal["_blocked_moves"] = goal.get("_blocked_moves", 0) + 1
@@ -292,6 +412,7 @@ def step(frame, mode, goal):
         return _boss(frame)
     enter = frame.find("进入位面", "进入下一位面", area=(740, 810, 1180, 980))
     if enter:
+        goal.pop("_last_trotter", None)
         return click(*enter.point)
     # 骰面结算页和棋盘是两个画面。先用本次投出的效果，保留有限的重投和作弊次数。
     effect = frame.find("确认效果", area=(1300, 870, 1900, 1040))

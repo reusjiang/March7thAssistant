@@ -4,6 +4,7 @@ import numpy as np
 
 from module.logger import log
 
+from . import chapters
 from .actions import Intervention, click, drag, key, observe, sleep
 from .goals import GOLD, GROUPS, INDEX, SWARM, _clean, catalog_page, chapter_popup, chapter_rows, trail_detail, trail_nodes
 
@@ -26,9 +27,18 @@ def is_home(frame, mode):
 
 
 def _page(frame, mode):
-    if frame.has("取消", "是否", "确认购买", "覆盖存档", "消耗星琼", "消耗开拓力",
+    if frame.has("取消", "确认购买", "覆盖存档", "消耗星琼", "消耗开拓力",
                  area=(420, 330, 1500, 830), contains=True):
         return ""
+    # 「鲁珀特三世正在路上」的背景故事也有问句。只排除详情栏内的这一句。
+    for row in frame.texts((420, 330, 1500, 830)):
+        if "是否" in row.text:
+            x, y = row.point
+            if not (mode == SWARM and 1220 <= x <= 1450 and 475 <= y <= 535
+                    and _clean(row.text) == "它是否已在路上?"
+                    and frame.has("鲁珀特三世正在路上", area=(1190, 116, 1815, 252))
+                    and trail_detail(frame)):
+                return ""
     # 「践行方式」文字可能含「购买3个商品」，购买按钮仍需拦截。
     if frame.has("购买", area=(420, 330, 1500, 830)):
         return ""
@@ -38,6 +48,8 @@ def _page(frame, mode):
         return "主页"
     if mode == SWARM and chapter_popup(frame):
         return "章节收集奖励"
+    if mode == SWARM and chapters.detail_close(frame):
+        return "章节条件"
     if mode == SWARM and trail_detail(frame):
         return "节点详情"
     if frame.has("购买", area=(420, 330, 1500, 830), contains=True):
@@ -123,7 +135,7 @@ def _extra_gift(frame):
 def _claim(frame, mode, ledger):
     _verify_uid(frame, ledger)
     page = _page(frame, mode)
-    if not page or page in ("主页", "模拟宇宙"):
+    if not page or page in ("主页", "模拟宇宙", "章节条件"):
         return frame
     for _ in range(20):
         button = frame.find("一键领取", "全部领取", "领取全部", area=(1030, 833, 1900, 1050))
@@ -172,11 +184,91 @@ def _rows(frame):
     return tuple(label.text for label in frame.texts((455, 201, 1860, 1000)))
 
 
-def _list(frame, mode, ledger, scroll=True):
+def _inspect_locks(frame, ledger, attempted):
+    """仅点名称和锁都能复核的菱形。没有读到详情时仍可使用内置的章节表。"""
+    while _page(frame, SWARM) == "章节":
+        _verify_uid(frame, ledger)
+        pending = [(name, xy) for name, xy in chapters.visible_locks(frame).items()
+                   if name not in attempted and name not in ledger.data["chapter_requirements"]
+                   and ledger.data["chapters"].get(name) != 0]
+        if not pending:
+            break
+        name, (x, y) = pending[0]
+        attempted.add(name)
+        current = observe()
+        _verify_uid(current, ledger)
+        if _page(current, SWARM) != "章节":
+            raise Intervention("章节星图发生变化，已停止查看解锁条件。")
+        point = chapters.visible_locks(current).get(name)
+        if not point or abs(point[0]-x) > 14 or abs(point[1]-y) > 14:
+            frame = current
+            continue
+        click(*point)
+        sleep(.45)
+        frame = _arrive(SWARM, ledger, {"章节", "章节条件"})
+        if _page(frame, SWARM) == "章节条件":
+            condition = chapters.requirement(frame, name)
+            if condition and condition != chapters.REQUIREMENTS[name]:
+                # 新版本有变化时以两帧一致的游戏文案为准，避免误读数字污染后续排程。
+                frame = _arrive(SWARM, ledger, {"章节条件"})
+                if chapters.requirement(frame, name) != condition:
+                    condition = None
+            if condition and ledger.record_requirement(frame, name):
+                log.info(f"确认章节「{name}」需要{condition[0]}点，通关第{'一二三'[condition[1]-1]}位面。")
+            click(*chapters.detail_close(frame).point)
+            frame = _arrive(SWARM, ledger, {"章节"})
+    return frame
+
+
+def _chapter_link(frame, attempted):
+    for name, y in chapter_rows(frame):
+        if name in chapters.REQUIREMENTS and name not in attempted and 353 <= y <= 798:
+            if button := frame.find("前往", area=(1310, y-24, 1495, y+24)):
+                return name, button.point
+    return None
+
+
+def _chapters(frame, ledger):
+    """星图上的锁和列表中的「前往」各最多尝试一次。列表跳转后从头读取新位置。"""
+    attempted = set(ledger.data["chapter_requirements"])
+    jumped = set()
+    for _ in range(len(chapters.REQUIREMENTS) + 1):
+        if _page(frame, SWARM) == "章节":
+            frame = _inspect_locks(frame, ledger, attempted)
+            click(1790, 939)
+            frame = _arrive(SWARM, ledger, {"章节收集奖励", "章节"})
+        if _page(frame, SWARM) != "章节收集奖励":
+            break
+
+        excluded = attempted | jumped
+        frame = _list(frame, SWARM, ledger, stop=lambda f: _chapter_link(f, excluded))
+        link = _chapter_link(frame, excluded)
+        if not link:
+            break
+        name, (x, y) = link
+        current = observe()
+        _verify_uid(current, ledger)
+        if _page(current, SWARM) != "章节收集奖励":
+            raise Intervention("章节收集奖励页面发生变化，已停止定位章节。")
+        # 滚动停止前，两次读到的同一行常相差几像素。只点击复核帧上的按钮。
+        fresh = _chapter_link(current, excluded)
+        if (not fresh or fresh[0] != name or abs(fresh[1][0] - x) > 12 or abs(fresh[1][1] - y) > 12):
+            frame = current
+            continue
+        jumped.add(name)
+        click(*fresh[1])
+        sleep(1)
+        frame = _arrive(SWARM, ledger, {"章节收集奖励", "章节"})
+    return frame
+
+
+def _list(frame, mode, ledger, scroll=True, *, stop=None):
     page = _page(frame, mode)
     frame = _claim(frame, mode, ledger)
     if scroll and not frame.has("未解锁", area=(1640, 225, 1910, 1020)):
         for _ in range(5 if page == "章节收集奖励" else 3):
+            if stop and stop(frame):
+                break
             before = _rows(frame)
             if page == "章节收集奖励":
                 drag(907, 749, 907, 419)
@@ -205,7 +297,8 @@ def _trail(frame, ledger):
                      for name, (x, y), state in trail_nodes(frame)
                      if _selectable_node(frame, x, y, state) and name not in visited and y >= 298]
         if not available:
-            if visited or any(state == "进行中" for _, _, state in trail_nodes(frame)):
+            # 上方仍有进行中的分支时，下方也可能已有新节点。不要在第一处「进行中」停止。
+            if visited and not any(y >= 700 for _, (_, y), _ in trail_nodes(frame)):
                 break
             # 后续节点位于当前视野下方。只在仍处于已核实的任务树时滚动。
             before = _rows(frame)
@@ -225,7 +318,8 @@ def _trail(frame, ledger):
             frame = current
             continue
         visited.add(name)
-        click(x, y - 130)
+        # 顶行的图标有时被「点亮行者之道」提示条盖住，此时点同一根柱子的下半段。
+        click(x, y - (60 if y < 390 else 130))
         frame = _arrive(SWARM, ledger, {"行者之道", "节点详情"})
         if detail := trail_detail(frame):
             if detail[0] != name:
@@ -279,11 +373,16 @@ def _gold(frame, ledger):
 
 def _return(frame, mode, ledger):
     for _ in range(3):
+        _verify_uid(frame, ledger)
         if is_home(frame, mode):
             return frame
-        if not _page(frame, mode):
+        page = _page(frame, mode)
+        if not page:
             break
-        key("esc")
+        if page == "章节条件":
+            click(*chapters.detail_close(frame).point)
+        else:
+            key("esc")
         frame = _arrive(mode, ledger, ())
     raise Intervention(f"未能从奖励页返回「{mode}」主页，请手动返回再继续。")
 
@@ -355,13 +454,12 @@ def audit(frame, mode, ledger):
         frame = _arrive(mode, ledger, ())
         if is_home(frame, mode):
             continue
-        if (_page(frame, mode) in ("章节", "秘闻") and frame.has("解锁进度", area=(1440, 855, 1870, 1008), contains=True)):
+        if mode == SWARM and _page(frame, mode) == "章节":
+            frame = _chapters(frame, ledger)
+        elif _page(frame, mode) == "秘闻" and frame.has("解锁进度", area=(1440, 855, 1870, 1008), contains=True):
             click(1790, 939)
             frame = _arrive(mode, ledger, ())
-            if mode == SWARM and _page(frame, mode) == "章节收集奖励":
-                frame = _list(frame, mode, ledger)
-            else:
-                frame = _claim(frame, mode, ledger)
+            frame = _claim(frame, mode, ledger)
         elif mode == SWARM and _page(frame, mode) in ("奖励一览", "行者之道·远行"):
             frame = _list(frame, SWARM, ledger)
         elif mode == SWARM and _page(frame, mode) in ("觐见行迹", "行者之道"):

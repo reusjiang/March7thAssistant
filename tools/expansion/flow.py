@@ -5,7 +5,7 @@ from collections import deque
 
 from module.logger import log
 from tasks.base.universe_expansion import select_expansion, selected_expansion
-from . import audience, board, catalog, party, rewards, rooms, shop
+from . import audience, board, catalog, party, revival, rewards, rooms, shop
 from .actions import Intervention, check, click, drag, key, observe, sleep
 from .goals import GOLD, SWARM, SWARM_PATHS
 
@@ -212,10 +212,13 @@ def step(frame, mode, goal):
 class Watchdog:
     """排除延迟、UID、飘字及识别抖动。重复点击和等待自动战斗各自有上限。"""
 
-    def __init__(self):
+    def __init__(self, mode=None):
+        self.mode = mode
         self.recent = deque(maxlen=36)
         self.battle_start = None
         self.field = False
+        self.exit_heights = deque(maxlen=4)
+        self.extra_checks = 0
 
     def inspect(self, frame):
         dialogue = frame.has("事件", area=TITLE) and not frame.has("状态效果", contains=True)
@@ -225,14 +228,23 @@ class Watchdog:
             if time.monotonic() - self.battle_start >= 600:
                 raise Intervention("单场战斗已超过 10 分钟，请检查自动战斗或队伍状态。")
             self.recent.clear()
+            self.field = False
             return
         self.battle_start = None
         field = frame.has("状态效果", area=(1610, 150, 1910, 315), contains=True)
         if self.field != field:
             self.recent.clear()
             self.field = field
+            self.exit_heights.clear()
+            self.extra_checks = 6
         if field:
             labels = frame.texts((0, 0, 470, 80))
+            if self.mode == SWARM:
+                marker = frame.find("觐见装置", "勤见装置", area=(850, 115, 1071, 525))
+                if marker:
+                    self.exit_heights.append(marker.point[1])
+                else:
+                    self.exit_heights.clear()
         elif dialogue:
             labels = frame.texts((1080, 170, 1900, 985))
         else:
@@ -244,9 +256,14 @@ class Watchdog:
             repeats = sum(len(prev & signature) >= .72 * max(len(prev), len(signature)) for prev in self.recent)
             limit = 32 if field else 15 if frame.has("难题等级", contains=True) else 10
             if repeats >= limit:
-                if field and _reentry_room(frame) and not rooms._locked(frame):
+                if not field or not _reentry_room(frame) or rooms._locked(frame):
+                    raise Intervention("同一画面反复出现，已停止重复操作。请处理当前画面后继续。")
+                # 搜索可能已用完步数。正前方的装置名随靠近持续上移时，最多额外检查六帧。
+                ys = self.exit_heights
+                approaching = len(ys) == 4 and ys[0] >= ys[1] >= ys[2] >= ys[3] and ys[0] - ys[3] >= 6
+                if not self.extra_checks or not approaching:
                     raise rooms.ExitBlocked("在同一区域反复寻路，已停止移动。")
-                raise Intervention("同一画面反复出现，已停止重复操作。请处理当前画面后继续。")
+                self.extra_checks -= 1
             self.recent.append(signature)
 
 
@@ -266,9 +283,8 @@ def _guard(frame, mode, ledger):
 def _empty_effect_prompt(frame):
     body = frame.texts((300, 220, 1640, 865))
     return (len(body) == 4 and frame.has("提示", area=(850, 380, 1060, 450))
-            and frame.has("是否放弃本次骰面效果选择，并获取10宇宙碎片？",
-                          "是否放弃本次骰面效果选择,并获取10宇宙碎片?",
-                          area=(680, 470, 1250, 580))
+            and any(re.fullmatch(r"是否放弃本次[骰般]面效果选择[，,]并获取10宇宙碎片[？?]", row.text)
+                    for row in frame.texts((680, 470, 1250, 580)))
             and frame.has("取消", area=(600, 620, 910, 725))
             and frame.has("确认", area=(1020, 620, 1350, 725)))
 
@@ -321,6 +337,19 @@ def _swarm_plane_intro(frame):
             and not frame.has("确认", "取消", "结算", contains=True))
 
 
+def _swarm_loading(frame):
+    if frame.has("新位面写入中", area=(660, 815, 1260, 960), contains=True):
+        return True
+    # 确认命途后的黑底金色图标偶尔被读成“品”。排除底部 UID 和图标内的单字，
+    # 只在其余画面没有文字且几乎全黑时复用位面加载的有界等待。
+    if any(len(s.text) > 1 or abs(s.point[0] - 960) > 65 or abs(s.point[1] - 540) > 65
+           for s in frame.texts((0, 0, 1920, 1030))):
+        return False
+    background = frame.crop((80, 60, 1840, 1020))[::16, ::16]
+    icon = frame.crop((900, 480, 1020, 600))
+    return (background < 40).mean() > .98 and (icon.min(axis=2) > 100).sum() > 500
+
+
 def _blessing_vendor(frame):
     return (frame.has("螺丝咕姆祝福商店", area=(120, 820, 820, 1005), contains=True)
             and frame.has("离开", area=(1320, 600, 1880, 990), contains=True)
@@ -333,6 +362,14 @@ def _pot_challenge(frame):
             and frame.has("击破", area=(680, 390, 1580, 670), contains=True)
             and frame.has("点击空白处关闭", area=(660, 700, 1260, 940))
             and not frame.has("取消", "确认", "结算", contains=True))
+
+
+def _swarm_interrupted(frame):
+    """虚无狭间会直接显示探索中断报告。和「暂离」或普通剧情区分开。"""
+    return (frame.has("来自黑塔的分析报告", area=(635, 165, 1400, 300))
+            and frame.has("探索中断", area=(290, 495, 590, 593))
+            and frame.has(SWARM, area=(290, 595, 590, 655))
+            and frame.has("点击空白处继续", area=(550, 730, 1370, 1080)))
 
 
 def _resume(mode, ledger):
@@ -360,9 +397,13 @@ def _resume(mode, ledger):
         press(frame, "取消", area=(600, 620, 910, 725))
         sleep(1)
         frame = observe()
+        effect = (400, 330, 895, 805)
         if (mode == SWARM and frame.has("选择生效目标", area=board.PHASE)
-                and frame.has("毁灭·焦土征服", area=(400, 330, 895, 805), contains=True)
-                and frame.has("生效中", area=(400, 330, 895, 805))
+                and (frame.has("毁灭·焦土征服", area=effect, contains=True)
+                     or (frame.has("记忆", area=effect, contains=True)
+                         and frame.has("复制", area=effect, contains=True)
+                         and frame.has("首领", area=effect, contains=True)))
+                and frame.has("生效中", area=effect)
                 and frame.has("没有符合条件的目标", area=board.SELECTION)):
             _guard(frame, mode, ledger)
             return frame
@@ -375,7 +416,8 @@ def _resume(mode, ledger):
     _guard(frame, mode, ledger)
     if mode == SWARM and _pot_challenge(frame):
         return frame
-    if mode == SWARM and (_swarm_plane_intro(frame) or _blessing_vendor(frame) or shop.catalog(frame)):
+    if mode == SWARM and (_swarm_plane_intro(frame) or _blessing_vendor(frame) or shop.catalog(frame)
+                          or _swarm_interrupted(frame)):
         return frame
     if _final_boss_info(frame, mode):
         return frame
@@ -392,10 +434,15 @@ def _resume(mode, ledger):
         frame = rewards.audit_catalog(frame, ledger)
     if rewards._page(frame, mode) in ("行者之道", "觐见行迹", "寰宇蝗灾章节", "章节",
                                       "难题", "测试", "秘闻", "秘闻奖励", "骰面图鉴", "奖励一览",
-                                      "章节收集奖励", "节点详情", "行者之道·远行"):
+                                      "章节收集奖励", "章节条件", "节点详情", "行者之道·远行"):
         ledger.observe(frame)
         return rewards._return(frame, mode, ledger)
     if frame.has("状态效果", area=(1610, 150, 1910, 315), contains=True):
+        # 大世界也有“状态效果”，但左上角的手机入口只在局外出现。
+        # 从这里前往扩展装置，指定队伍在下载角色和局内移动前核实。
+        if (mode == SWARM and not frame.battle
+                and frame.match("./assets/images/screen/main.png", (0, 35, 105, 136), .92)):
+            return enter(frame, mode, None if catalog_checked else ledger)
         frame = _check_party(frame, ledger)
         key("esc")
         sleep(1.2)
@@ -418,9 +465,7 @@ def _resume(mode, ledger):
 
 
 def _reentry_room(frame):
-    area = (0, 0, 460, 70)
-    return frame.find("战斗", "休整", "事件", "首领", area=area) or next(
-        (label for label in frame.texts(area) if label.text.strip("·。，,") in ("事件·虫群", "战斗·虫群")), None)
+    return rooms.room_label(frame, "战斗", "精英", "休整", "事件", "首领", "空白", "奖励", "事件·虫群", "战斗·虫群")
 
 
 def _reenter_swarm(ledger):
@@ -511,7 +556,7 @@ def explore(mode, ledger):
     frame = _resume(mode, ledger)
     goal = ledger.goal()
     actual_path = None
-    watchdog = Watchdog()
+    watchdog = Watchdog(mode)
     unknown = 0
     won = lost = False
     verified = False
@@ -519,12 +564,12 @@ def explore(mode, ledger):
     reentered = False
     for _ in range(4000):
         check()
-        if mode == SWARM and frame.has("新位面写入中", area=(660, 815, 1260, 960), contains=True):
+        if mode == SWARM and _swarm_loading(frame):
             for _ in range(35):
                 sleep(1)
                 frame = observe()
                 _guard(frame, mode, ledger)
-                if frame.labels and not frame.has("新位面写入中", contains=True):
+                if frame.labels and not _swarm_loading(frame):
                     break
             else:
                 raise Intervention("等待新位面加载超时，已保留当前进度。")
@@ -545,6 +590,9 @@ def explore(mode, ledger):
         if mode == SWARM:
             level = getattr(ledger, "swarm_level", 0) or goal["difficulty"]
             goal["shop_enabled"] = shop.enabled(level, goal.get("target", ""))
+            if slots := goal.pop("revive_requested", None):
+                frame = revival.use(frame, slots, lambda current: _guard(current, mode, ledger))
+                continue
             if shop.enhancement(frame) or shop.catalog(frame):
                 if goal.get("leaving_shop"):
                     raise Intervention("未能离开商店，已停止重复操作。")
@@ -594,7 +642,7 @@ def explore(mode, ledger):
                 raise Intervention("未识别到开始或继续探索按钮。")
             won = lost = False
             verified = False
-            watchdog = Watchdog()
+            watchdog = Watchdog(mode)
             unknown = 0
             for _ in range(8):
                 sleep(.65)
@@ -608,6 +656,9 @@ def explore(mode, ledger):
         if frame.has("挑战成功", "探索成功", "通关成功", area=(410, 30, 1530, 565)):
             won = True
         if frame.has("战斗失败", "挑战失败", "探索失败", area=(410, 30, 1530, 565)):
+            lost = True
+        if mode == SWARM and not lost and _swarm_interrupted(frame):
+            log.info("本次探索已中断，返回主页后核对章节，不计入通关。")
             lost = True
         if not frame.battle:
             ledger.observe(frame)
@@ -628,7 +679,7 @@ def explore(mode, ledger):
             if mode == SWARM:
                 if frame.has("选择移动目标", area=(640, 80, 1260, 190)):
                     for name in tuple(goal):
-                        if name.startswith(("exit_", "enemy_")):
+                        if name.startswith(("exit_", "enemy_", "revive_")):
                             goal.pop(name)
                     for label in frame.texts((420, 398, 870, 492)):
                         name = label.text.strip("【「[").split("·")[0]
@@ -653,7 +704,7 @@ def explore(mode, ledger):
                 raise
             reentered = True
             frame = _advance_from_entrance(_reenter_swarm(ledger), ledger)
-            watchdog = Watchdog()
+            watchdog = Watchdog(mode)
             unknown = 0
             for k in tuple(goal):
                 if k.startswith(("exit_", "enemy_")):

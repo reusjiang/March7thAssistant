@@ -3,8 +3,10 @@ import time
 
 from module.automation import auto
 from module.config import cfg
+from module.logger import log
 from tasks.weekly.unknowable_ui import Frame
 from utils.pause import pause_ctl
+from .goals import SWARM
 
 
 class Intervention(RuntimeError):
@@ -48,9 +50,20 @@ def visual_frame():
 
 def observe():
     frame = Frame.read(_capture())
-    if _ledger and not _ledger.account_matches(frame):
-        raise Intervention("画面上的 UID 与指定账号不符，已停止操作。")
-    return frame
+    if not _ledger or _ledger.account_matches(frame):
+        return frame
+    if _ledger.mode == SWARM:
+        # 首领战特效期间偶有单帧误读。复核期间不发出输入，不沿用有冲突的旧画面。
+        log.warning("账号识别不一致，暂停操作并重新核对两次。")
+        for _ in range(2):
+            sleep(.35)
+            frame = Frame.read(_capture())
+            if not _ledger.account_matches(frame, require_visible=True):
+                break
+        else:
+            log.info("已连续两次核实指定账号，继续寰宇蝗灾。")
+            return frame
+    raise Intervention("画面上的 UID 未能核实为指定账号，已停止操作。")
 
 
 def _send(action, *args, **kwargs):

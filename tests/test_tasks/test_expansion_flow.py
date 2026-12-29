@@ -106,6 +106,42 @@ def test_nested_capture_detects_changed_uid(monkeypatch, ui, ledger):
     monkeypatch.setattr(Frame, "read", Mock(return_value=frame(("UID:987654321", 98, 1053))))
     with pytest.raises(Intervention, match="UID|账号"):
         actions.observe()
+    Frame.read.assert_called_once()
+
+
+def test_swarm_uid_conflict_requires_two_visible_matches_and_returns_latest_frame(monkeypatch, ui, tmp_path):
+    monkeypatch.setattr(actions, "_ledger", Ledger(tmp_path, "123456789", SWARM))
+    monkeypatch.setattr(actions, "check", Mock())
+    monkeypatch.setattr(actions, "sleep", ui.sleep)
+    current = frame(("UID:123456789", 98, 1053), ("选择祝福", 140, 80))
+    monkeypatch.setattr(Frame, "read", Mock(side_effect=[
+        frame(("UID:123456788", 98, 1053), battle=True),
+        frame(("UID：123456789", 98, 1053), battle=True), current]))
+    assert actions.observe() is current
+    assert ui.auto.take_screenshot.call_count == 3
+    ui.auto.press_key.assert_not_called()
+    ui.auto.click_element_with_pos.assert_not_called()
+
+
+@pytest.mark.parametrize("first,second,reads", [
+    ((), (), 2),
+    (("UID:987654321",), (), 2),
+    (("UID:123456789",), (), 3),
+    (("UID:123456789",), ("UID:987654321",), 3),
+    (("UID:123456789",), ("UID:123456789", "UID:987654321"), 3),
+])
+def test_swarm_uid_recheck_stops_on_missing_or_conflicting_evidence(
+        monkeypatch, ui, tmp_path, first, second, reads):
+    monkeypatch.setattr(actions, "_ledger", Ledger(tmp_path, "123456789", SWARM))
+    monkeypatch.setattr(actions, "check", Mock())
+    monkeypatch.setattr(actions, "sleep", ui.sleep)
+    views = [frame(*((s, 98, 1053) for s in names)) for names in (("UID:987654321",), first, second)]
+    monkeypatch.setattr(Frame, "read", Mock(side_effect=views))
+    with pytest.raises(Intervention, match="UID"):
+        actions.observe()
+    assert ui.auto.take_screenshot.call_count == reads
+    ui.auto.press_key.assert_not_called()
+    ui.auto.click_element_with_pos.assert_not_called()
 
 
 @pytest.mark.parametrize("warning", [
@@ -165,6 +201,20 @@ def test_settlement_only_counts_one_run_and_rechecks_rewards(ui, ledger, monkeyp
     ui.audit.assert_called_once()
 
 
+def test_nihility_report_counts_one_attempt_and_rechecks_chapters(ui, ledger, monkeypatch):
+    swarm = Ledger(ledger.file.parent.parent, ledger.uid, SWARM)
+    report = frame(("来自黑塔的分析报告", 866, 236), ("探索中断", 433, 550),
+                   (SWARM, 433, 621), ("点击空白处继续", 962, 912))
+    assert not flow._swarm_interrupted(frame(("探索中断", 433, 550), (SWARM, 433, 621)))
+    ui.observe.side_effect = [report, report, home(SWARM)]
+    monkeypatch.setattr(swarm, "complete", lambda: ui.audit.called)
+    monkeypatch.setattr(flow.rooms, "click", ui.click)
+    assert flow.explore(SWARM, swarm)
+    assert (swarm.data["runs"], swarm.data["wins"]) == (1, 0)
+    assert not swarm.data["chapters"] and not swarm.data["swarm_path_wins"]
+    ui.audit.assert_called_once()
+
+
 def test_unknown_screen_stops_without_new_inputs_or_win(ui, ledger, monkeypatch):
     ui.observe.return_value = frame((GOLD, 153, 51))
     monkeypatch.setattr(flow, "step", Mock(return_value=False))
@@ -174,6 +224,34 @@ def test_unknown_screen_stops_without_new_inputs_or_win(ui, ledger, monkeypatch)
     assert not ledger.complete() and ledger.data["runs"] == 0
     ui.click.assert_not_called()
     ui.key.assert_not_called()
+
+
+def test_swarm_loading_icon_can_outlast_unknown_screen_budget(ui, ledger, monkeypatch):
+    swarm = Ledger(ledger.file.parent.parent, ledger.uid, SWARM)
+    loading = frame(("品", 962, 548), ("UID:123456789", 90, 1053))
+    loading.image.paste((219, 194, 145), (940, 520, 980, 560))
+    monkeypatch.setattr(flow, "_resume", lambda *args: loading)
+    monkeypatch.setattr(swarm, "complete", lambda: ui.audit.called)
+    ui.observe.side_effect = [loading] * 14 + [home(SWARM)]
+    assert flow.explore(SWARM, swarm)
+    assert ui.observe.call_count == 15
+    ui.click.assert_not_called()
+    ui.key.assert_not_called()
+
+    ui.observe.side_effect = None
+    ui.observe.return_value = loading
+    with pytest.raises(Intervention, match="加载超时"):
+        flow.explore(SWARM, swarm)
+    assert ui.observe.call_count == 15 + 35
+    ui.click.assert_not_called()
+
+
+def test_swarm_loading_distinguishes_empty_frames_and_dialogs():
+    assert not flow._swarm_loading(frame(("品", 963, 540)))
+    assert flow._swarm_loading(frame(("新位面写入中", 960, 880)))
+    dialog = frame(("取消", 730, 675), ("确认", 1180, 675))
+    dialog.image.paste("white", (940, 520, 980, 560))
+    assert not flow._swarm_loading(dialog)
 
 
 def test_failed_transition_from_expansion_device_does_not_click_again(ui):
@@ -204,9 +282,10 @@ def test_difficulty_selection_precedes_download(ui):
     ui.click.assert_called_with(1541, 950)
 
 
-def test_swarm_reenter_uses_active_save_only(ui, tmp_path, monkeypatch):
+@pytest.mark.parametrize("area", ["战斗", "·精英"])
+def test_swarm_reenter_uses_active_save_only(ui, tmp_path, monkeypatch, area):
     book = Ledger(tmp_path, "123456789", SWARM)
-    room = frame(("战斗", 80, 28), ("状态效果", 1816, 244))
+    room = frame((area, 80, 28), ("状态效果", 1816, 244))
     menu = frame(("模拟宇宙：寰宇蝗灾", 1520, 67), ("难度Ⅳ", 1516, 108), ("探索进度", 1520, 594),
                  ("暂离", 1360, 812), ("结束并结算", 1402, 956))
     office = frame(("黑塔的办公室", 120, 30), ("「模拟宇宙」", 1300, 620))
@@ -227,7 +306,7 @@ def test_swarm_reenter_uses_active_save_only(ui, tmp_path, monkeypatch):
     ui.click.assert_called_once_with(1360, 812)
 
 
-@pytest.mark.parametrize("area", ["战斗", "·事件·虫群", "战斗·虫群", "首领"])
+@pytest.mark.parametrize("area", ["战斗", "·精英", "·事件·虫群", "战斗·虫群", "首领", "空白", "·奖励"])
 def test_swarm_only_retries_exit_once_per_room(ui, tmp_path, monkeypatch, area):
     book = Ledger(tmp_path, "123456789", SWARM)
     room = frame((area, 80, 28), ("状态效果", 1816, 244))
@@ -349,6 +428,28 @@ def test_account_party_is_shared_by_modes_but_not_by_accounts(ui, ledger):
                                      ("真珠", 1754, 508), ("星神★阿哈", 1725, 601)), party)
 
 
+def test_swarm_enters_from_overworld_without_requiring_party_outside(ui, ledger, monkeypatch):
+    swarm = Ledger(ledger.file.parent.parent, ledger.uid, SWARM)
+    swarm.party = ("爻光", "绯英", "真珠", "星神★阿哈")
+    outside = frame(("流梦礁", 85, 28), ("状态效果", 1815, 244), ("艾莲", 1754, 414))
+    with Image.open("./assets/images/screen/main.png") as phone:
+        outside.image.paste(phone.convert("RGB"), (27, 66))
+    ui.observe.return_value = outside
+    destination = home(SWARM)
+    enter = Mock(return_value=destination)
+    monkeypatch.setattr(flow, "enter", enter)
+    assert flow._resume(SWARM, swarm) is destination
+    enter.assert_called_once_with(outside, SWARM, swarm)
+    ui.key.assert_not_called()
+
+    # 同样的状态栏，缺少手机入口时不得把局内错误队伍当作大世界。
+    ui.observe.return_value = frame(("战斗", 85, 28), ("状态效果", 1815, 244), ("艾莲", 1754, 414))
+    with pytest.raises(Intervention, match="指定的四人"):
+        flow._resume(SWARM, swarm)
+    assert enter.call_count == 1
+    ui.key.assert_not_called()
+
+
 def test_wrong_team_stops_before_field_input_and_never_starts_unknown_portraits(ui, ledger):
     ledger.party = ("爻光", "绯英", "真珠", "星神★阿哈")
     ui.observe.return_value = frame(("战斗", 80, 28), ("状态效果", 1810, 244),
@@ -372,6 +473,46 @@ def test_dialogue_with_ocr_noise_and_false_battle_marker_still_stops():
             text = "老客户接下来我要教会你贸易的最后一条准" + chr(0x4e00+i)
             watchdog.inspect(frame((GOLD, 153, 51), ("事件", 128, 80), (text, 1576, 622+i % 3),
                                    (f"{i}ms", 1846, 95), battle=True))
+
+
+def _boss_field(x=None, y=None):
+    labels = [("首领", 82, 28), ("状态效果", 1811, 244)]
+    if x is not None:
+        labels.append(("勤见装置", x, y))
+    return frame(*labels)
+
+
+def test_swarm_watchdog_allows_bounded_progress_near_exit():
+    watchdog = flow.Watchdog(SWARM)
+    field = _boss_field()
+    for _ in range(29):
+        watchdog.inspect(field)
+    # 实机在第 33 帧已经接近出口。不能在继续靠近时立即暂离重进。
+    for x, y in [(996, 328), (1000, 327), (1006, 323), (1016, 318)]:
+        watchdog.inspect(_boss_field(x, y))
+    for y in range(315, 300, -3):
+        watchdog.inspect(_boss_field(998, y))
+    with pytest.raises(flow.rooms.ExitBlocked):
+        watchdog.inspect(_boss_field(998, 300))
+
+
+@pytest.mark.parametrize("mode,x,ys", [
+    (GOLD, 1000, [328, 327, 323, 318]),
+    (SWARM, 1000, [328, 328, 328, 328]),
+    (SWARM, 1000, [328, 327, 325, 324]),
+    (SWARM, 1000, [328, 324, 325, 318]),
+    (SWARM, 1000, [328, None, 323, 318]),
+    (SWARM, 1300, [328, 327, 323, 318]),
+])
+def test_watchdog_keeps_limit_without_progress_toward_swarm_exit(mode, x, ys):
+    watchdog = flow.Watchdog(mode)
+    field = _boss_field()
+    for _ in range(29):
+        watchdog.inspect(field)
+    for y in ys[:-1]:
+        watchdog.inspect(_boss_field(x, y) if y else field)
+    with pytest.raises(flow.rooms.ExitBlocked):
+        watchdog.inspect(_boss_field(x, ys[-1]))
 
 
 def test_battle_has_independent_deadline(monkeypatch):
@@ -421,6 +562,20 @@ def test_difficulty_must_change_before_download(ui):
 
 def empty_target_prompt(message="是否放弃本次骰面效果选择，并获取10宇宙碎片？"):
     return frame(("提示", 960, 414), (message, 954, 526), ("取消", 769, 671), ("确认", 1188, 671))
+
+
+def test_swarm_resume_rechecks_memory_copy_before_skipping_empty_effect(ui, tmp_path):
+    ledger = Ledger(tmp_path, "123456789", SWARM)
+    prompt = empty_target_prompt("是否放弃本次般面效果选择，并获取10宇宙碎片？")
+    board = frame(("选择生效目标", 884, 144), ("扰动等级", 484, 174), ("生效中", 653, 516),
+                  ("【记忆?与质欲】", 653, 462), ("选择1个区域，将该区域复制", 653, 558),
+                  ("首领区域除外", 653, 625), ("没有符合条件的目标", 1630, 905),
+                  ("放弃", 1647, 984), ("+10", 1812, 984))
+    ui.observe.side_effect = [prompt, board]
+    assert flow._resume(SWARM, ledger) is board
+    ui.click.assert_called_once_with(769, 671)
+    with pytest.raises(Intervention):
+        flow._guard(prompt, SWARM, ledger)
 
 
 def test_empty_effect_only_confirms_after_verifying_board(ui, ledger, monkeypatch):

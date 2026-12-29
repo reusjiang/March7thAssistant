@@ -346,6 +346,14 @@ def test_swarm_chapter_popup_has_no_mode_heading(tmp_path, monkeypatch):
     assert not ledger._claimed("章节")
 
 
+def test_swarm_chapter_ii_mixed_roman_numerals_are_not_chapter_i(tmp_path):
+    ledger = Ledger(tmp_path, "123456789", SWARM)
+    ledger.observe(_chapters(("收集章节「欢愉I」", 518, 389), ("已领取", 1405, 389),
+                             ("收集章节「欢愉IⅡ」", 518, 603), ("前往", 1418, 604),
+                             ("收集章节「记忆III」", 518, 716), ("前往", 1418, 716)))
+    assert ledger.data["chapters"] == {"欢愉I": 0, "欢愉II": 1}
+
+
 def test_swarm_node_detail_overrides_requirement_and_checks_claim(tmp_path, monkeypatch):
     ledger = Ledger(tmp_path, "123456789", SWARM)
     tree = _tree(("路易斯·弗莱明的皮靴", 784, 565), ("进行中", 784, 607))
@@ -359,6 +367,26 @@ def test_swarm_node_detail_overrides_requirement_and_checks_claim(tmp_path, monk
     assert "交易" in ledger.goal()["target"]
     assert ledger.goal()["difficulty"] == 3
     assert ledger.goal()["path"] == "记忆"
+
+
+def test_swarm_rubert_story_question_does_not_hide_real_confirmations():
+    rows = (("鲁珀特三世正在路上", 1550, 194), ("践行方式", 1281, 253),
+            ("进入【首领·虫群】区域时，倒计时恰好为0（第四难度及以上）", 1532, 289),
+            ("它是否已在路上？", 1330, 504), ("激活奖励", 1280, 714))
+    assert rewards._page(page(*rows, mode=SWARM), SWARM) == "节点详情"
+    for text in ("是否确认购买？", "是否退出？", "是否", "取消", "它是否已在路上？"):
+        assert not rewards._page(page(*rows, (text, 960, 504), mode=SWARM), SWARM)
+    assert not rewards._page(page(*rows[1:], mode=SWARM), SWARM)
+
+
+def test_swarm_counter_diamond_is_not_negative_progress(tmp_path):
+    ledger = Ledger(tmp_path, "123456789", SWARM)
+    detail = page(("化身闪鳞之彩", 1558, 195), ("践行方式", 1292, 253),
+                  ("累计2次在同一次挑战中获得所有回响交错（第三难度及", 1544, 290),
+                  ("以上)", 1280, 318), ("-1/2", 1830, 379), ("背景故事", 1532, 446),
+                  ("激活奖励", 1280, 714), mode=SWARM)
+    ledger.observe(detail)
+    assert ledger.data["node_details"]["化身闪鳞之彩"] == "累计2次在同一次挑战中获得所有回响交错(第三难度及以上)（1/2）"
 
 
 def test_swarm_chapter_receipts_include_total_reward(tmp_path):

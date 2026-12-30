@@ -14,6 +14,8 @@
 
 ### 黄金与机械
 
+准备收齐常驻奖励时，可先看[黄金与机械奖励清单、秘闻路线与脚本适用范围](GoldAndGears.md)。
+
 ```powershell
 .\.venv\Scripts\python.exe main.py goldgears --account 小号 --after-finish None
 ```

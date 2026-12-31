@@ -4,6 +4,7 @@ from unittest.mock import Mock, call
 import pytest
 from PIL import Image, ImageDraw
 
+from module.automation.input_base import InputInterrupted
 from tasks.weekly.unknowable_ui import Frame, Label
 from tools.expansion import actions, audience, flow, rooms
 from tools.expansion.goals import GOLD, SWARM
@@ -70,6 +71,7 @@ def test_seal_requires_one_gold_bar_with_violet_on_both_sides():
 @pytest.fixture
 def controls(monkeypatch):
     inputs = Mock()
+    monkeypatch.setattr(rooms.turn_mode, "can_turn", lambda: True)
     for module, names in ((audience, ("turn", "sleep", "visual_frame", "hold")),
                           (rooms, ("key", "hold", "turn", "turn_left")), (flow, ("key",))):
         for name in names:
@@ -257,6 +259,22 @@ def test_back_down_mine_slope_only_once_after_boss(controls, room, after, patter
     else:
         controls.hold.assert_called_once_with("w", .65)
     controls.key.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", [GOLD, SWARM])
+def test_locked_after_battle_backs_down_mine_slope_without_turning(controls, monkeypatch, mode):
+    monkeypatch.setattr(rooms.turn_mode, "can_turn", lambda: False)
+    battle = field()
+    battle.battle = True
+    goal = {}
+    assert rooms.step(battle, mode, goal)
+    view = field()
+    view.labels = (view.labels[0], Label("首领", (82, 28)))
+    for x in range(315, 1600, 36):
+        view.image.paste("#f1b365", (x, 146, x+6, 600))
+    assert rooms.step(view, mode, goal)
+    assert rooms.step(view, mode, goal)
+    assert controls.mock_calls == [call.hold("s", 4.1), call.hold("s", 1.15)]
 
 
 @pytest.mark.parametrize("after_battle", [True, False])
@@ -458,3 +476,83 @@ def test_visual_capture_never_reads_ocr_or_reuses_failed_capture(monkeypatch):
     auto.take_screenshot.return_value = False
     with pytest.raises(actions.Intervention, match="无法获取"):
         actions.visual_frame()
+
+
+@pytest.mark.parametrize("mode", [SWARM, GOLD])
+def test_locked_device_approach_needs_new_frame_for_every_step(monkeypatch, controls, mode):
+    monkeypatch.setattr(rooms.turn_mode, "can_turn", lambda: False)
+    goal = {"exit_sweep": 0}
+    assert rooms.step(field(marker=1440), mode, goal)
+    assert rooms.step(field(Label("觐见装置", (510, 326))), mode, goal)
+    assert rooms.step(field(marker=961), mode, goal)
+    assert controls.mock_calls == [call.hold("d", .4), call.hold("a", .4), call.hold("w", .5)]
+
+
+def test_lock_during_scan_rechecks_before_next_turn(monkeypatch, controls):
+    handler = Mock(is_background=True)
+    monkeypatch.setattr(actions, "auto", Mock(input_handler=handler))
+    monkeypatch.setattr(actions, "check", Mock())
+    monkeypatch.setattr(audience, "turn", actions.turn)
+
+    def screen_changed():
+        monkeypatch.setattr(rooms.turn_mode, "can_turn", lambda: False)
+        return field(ocr=False)
+
+    controls.visual_frame.side_effect = screen_changed
+    goal = {"exit_sweep": 0}
+    assert not rooms.step(field(), SWARM, goal)
+    handler.mouse_move_relative.assert_called_once_with(-240, 0)
+    controls.hold.assert_not_called()
+    assert goal["exit_refresh"]
+    assert rooms.step(field(marker=470), SWARM, goal)
+    controls.hold.assert_called_once_with("a", .4)
+
+
+def test_locked_foreground_does_not_switch_or_send_keys(monkeypatch):
+    auto = Mock()
+    auto.input_handler.is_background = False
+    monkeypatch.setattr(actions, "auto", auto)
+    monkeypatch.setattr(actions, "check", Mock())
+    monkeypatch.setattr(rooms.turn_mode, "can_turn", lambda: False)
+    game = Mock()
+    monkeypatch.setattr("module.game.get_game_controller", game)
+    with pytest.raises(actions.Intervention, match="未启用后台"):
+        actions.turn(-120)
+    with pytest.raises(actions.Intervention, match="未启用后台"):
+        actions.hold("a", .5)
+    game.assert_not_called()
+    assert not auto.mock_calls
+
+
+@pytest.mark.parametrize("message", ["操作被停止", "无法安全切换游戏到前台，转视角已取消"])
+def test_unrelated_input_interruption_is_preserved(monkeypatch, controls, message):
+    handler = Mock(is_background=True)
+    handler.mouse_move_relative.side_effect = InputInterrupted(message)
+    monkeypatch.setattr(actions, "auto", Mock(input_handler=handler))
+    monkeypatch.setattr(actions, "check", Mock())
+    monkeypatch.setattr(audience, "turn", actions.turn)
+    with pytest.raises(InputInterrupted, match=message):
+        rooms.step(field(), SWARM, {"exit_sweep": 0})
+    controls.hold.assert_not_called()
+
+
+def test_focus_rejected_while_locking_only_rechecks_scene(monkeypatch, controls):
+    def lock_desktop(*args):
+        monkeypatch.setattr(rooms.turn_mode, "can_turn", lambda: False)
+        raise InputInterrupted("无法安全切换游戏到前台，转视角已取消")
+
+    handler = Mock(is_background=True)
+    handler.mouse_move_relative.side_effect = lock_desktop
+    monkeypatch.setattr(actions, "auto", Mock(input_handler=handler))
+    monkeypatch.setattr(actions, "check", Mock())
+    monkeypatch.setattr(audience, "turn", actions.turn)
+    goal = {}
+    assert not rooms.step(field(marker=1400), SWARM, goal)
+    controls.hold.assert_not_called()
+    assert rooms.step(field(marker=490), SWARM, goal)
+    controls.hold.assert_called_once_with("a", .4)
+    monkeypatch.setattr(rooms.turn_mode, "can_turn", lambda: True)
+    handler.mouse_move_relative.side_effect = None
+    controls.visual_frame.return_value = field(ocr=False)
+    assert rooms.step(field(marker=1440), SWARM, goal)
+    assert handler.mouse_move_relative.call_count == 2

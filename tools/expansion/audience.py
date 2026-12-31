@@ -7,6 +7,7 @@ import numpy as np
 from module.config import cfg
 from module.config.platform import get_control_backend
 from module.logger import log
+from . import turn_mode
 from .actions import Intervention, hold, sleep, turn, visual_frame
 
 
@@ -123,6 +124,8 @@ class Navigator:
         return marker
 
     def _next(self):
+        if not turn_mode.can_turn():
+            return None
         frame = visual_frame()
         if prompt(frame, self.interact):
             log.info("发现交互提示，已停止移动，等待核对名称。")

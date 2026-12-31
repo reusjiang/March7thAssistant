@@ -18,6 +18,7 @@ def make(*labels):
 @pytest.fixture
 def inputs(monkeypatch):
     inputs = Mock()
+    monkeypatch.setattr(rooms.turn_mode, "can_turn", lambda: True)
     for name in ("attack", "hold", "key", "click", "observe", "sleep", "turn", "turn_left"):
         monkeypatch.setattr(rooms, name, getattr(inputs, name))
     monkeypatch.setattr(rooms, "_hotkey", lambda _, default: default)
@@ -742,3 +743,53 @@ def test_gap_scan_has_an_upper_limit(inputs):
     with pytest.raises(rooms.Intervention, match="传送门"):
         rooms.step(make(("命途狭间", 110, 28), ("状态效果", 1811, 244)), rooms.SWARM, goal)
     assert not inputs.mock_calls
+
+
+def test_keyboard_only_gap_before_and_after_audience(monkeypatch, inputs):
+    monkeypatch.setattr(rooms.turn_mode, "can_turn", lambda: False)
+    hud = (("命途狭间", 110, 28), ("状态效果", 1811, 244))
+    goal = {}
+    assert rooms.step(gap_with_diamond(1360), rooms.SWARM, goal)
+    assert rooms.step(make(*hud, ("F", 1090, 612), ("觐见", 1266, 613)), rooms.SWARM, goal)
+    assert rooms.step(make(*hud), rooms.SWARM, goal)
+    left = make(*hud)
+    left.image.paste("white", (330, 135, 374, 458))
+    assert rooms.step(left, rooms.SWARM, goal)
+    assert inputs.mock_calls == [call.hold("d", .65), call.key("f"), call.hold("s", 1.15), call.hold("a", .65)]
+
+
+def test_keyboard_only_advancing_marker_avoids_false_detour(monkeypatch, inputs):
+    monkeypatch.setattr(rooms.turn_mode, "can_turn", lambda: False)
+    goal = {}
+    for x in (728, 752, 776, 800, 824):
+        view = make(("首领", 82, 28), ("状态效果", 1811, 244), ("勤见装置", x, 330))
+        assert rooms.step(view, "黄金与机械", goal)
+    assert inputs.hold.call_args_list == [call("a", .2)] * 4 + [call("w", .5)]
+    assert "exit_detour" not in goal
+    inputs.turn.assert_not_called()
+
+
+def test_keyboard_only_search_rechecks_between_steps_and_stops(monkeypatch, inputs):
+    monkeypatch.setattr(rooms.turn_mode, "can_turn", lambda: False)
+    view = make(("战斗", 90, 30), ("状态效果", 1810, 245))
+    goal = {"exit_scan": 0}
+    for i in range(8):
+        assert rooms.step(view, rooms.SWARM, goal)
+        assert inputs.hold.call_count == i + 1
+    with pytest.raises(rooms.ExitBlocked):
+        rooms.step(view, rooms.SWARM, goal)
+    assert inputs.hold.call_args_list[:2] == [call("s", 1.15), call("a", .85)]
+    inputs.turn.assert_not_called()
+    inputs.turn_left.assert_not_called()
+
+
+@pytest.mark.parametrize("direction,key", [((-63, 5), "s"), ((55, 12), "w"), ((0, -48), "a"), ((25, 62), "d")])
+def test_keyboard_only_uses_minimap_direction(monkeypatch, inputs, direction, key):
+    monkeypatch.setattr(rooms.turn_mode, "can_turn", lambda: False)
+    monkeypatch.setattr(rooms, "_enemy_direction", lambda *args, **kwargs: direction)
+    view = make(("战斗", 90, 30), ("状态效果", 1810, 245))
+    goal = {"enemy_scan": 11}
+    assert rooms.step(view, "黄金与机械", goal)
+    with pytest.raises(rooms.Intervention, match="敌人"):
+        rooms.step(view, "黄金与机械", goal)
+    assert inputs.mock_calls == [call.hold(key, .65)]

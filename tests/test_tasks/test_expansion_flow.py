@@ -608,16 +608,19 @@ def test_pot_intro_allows_partial_room_title_but_not_confirmation():
     assert not flow._pot_challenge(frame(*labels[1:]))
 
 
-def test_final_boss_intro_identifies_gold_without_title(ui, ledger):
+@pytest.mark.parametrize("weakness", ["弱点", "等级87弱点", "等级95弱点", "等级95弱点@"])
+def test_final_boss_intro_identifies_gold_without_title(ui, ledger, weakness):
     labels = [("首领", 82, 28), ("弱化效果", 780, 318), ("回响推演：毁灭", 801, 503),
               ("在第三位面【首领】区域挑战首领的战斗中，首领获得物理属性弱点。", 1062, 358),
-              ("弱点", 875, 733), ("确认", 1390, 729)]
+              (weakness, 832, 732), ("确认", 1390, 729)]
     intro = frame(*labels)
     ui.observe.return_value = intro
     assert flow._resume(GOLD, ledger) is intro
     assert not flow._final_boss_info(intro, SWARM)
     assert not flow._final_boss_info(frame(*labels, ("取消", 734, 729)), GOLD)
     assert not flow._final_boss_info(frame(*labels[1:]), GOLD)
+    for text, x in (("弱点击破", 832), ("等级95弱点效果", 832), ("等级95弱点@@", 832), (weakness, 1170)):
+        assert not flow._final_boss_info(frame(*labels[:4], (text, x, 732), labels[-1]), GOLD)
     assert flow.step(intro, GOLD, {})
     ui.click.assert_called_once_with(1390, 729)
     ui.navigate.assert_not_called()

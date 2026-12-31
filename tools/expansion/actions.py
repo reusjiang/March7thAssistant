@@ -2,15 +2,21 @@
 import time
 
 from module.automation import auto
+from module.automation.input_base import InputInterrupted
 from module.config import cfg
 from module.logger import log
 from tasks.weekly.unknowable_ui import Frame
 from utils.pause import pause_ctl
+from . import turn_mode
 from .goals import SWARM
 
 
 class Intervention(RuntimeError):
     """未能安全推进时保留游戏进度。"""
+
+
+class TurnUnavailable(Intervention):
+    """从观察到转向之间桌面已变化，后台寻路必须等下一张完整帧。"""
 
 
 _deadline = 0.
@@ -66,8 +72,17 @@ def observe():
     raise Intervention("画面上的 UID 未能核实为指定账号，已停止操作。")
 
 
+def _check_desktop():
+    if not turn_mode.can_turn():
+        if getattr(auto.input_handler, "is_background", False):
+            raise TurnUnavailable("前台转向暂不可用，重新确认当前位置。")
+        raise Intervention("无法确认交互桌面且未启用后台操作，请解锁后继续。")
+
+
 def _send(action, *args, **kwargs):
     check()
+    if not getattr(auto.input_handler, "is_background", False):
+        _check_desktop()
     return action(*args, **kwargs) is not False
 
 
@@ -100,16 +115,27 @@ def attack():
 def turn(dx):
     from module.config.platform import get_control_backend
 
+    # 快速扫描会连续转向，暂停恢复后也必须重新核实，不能沿用首帧状态。
+    check()
+    _check_desktop()
     if get_control_backend(cfg) == "local" and not auto.input_handler.is_background:
         # 本地前台输入后端没有相对位移接口，沿用不可知域的窗口切换和转向方式。
         import ctypes
         from module.game import get_game_controller
 
-        check()
         if get_game_controller().switch_to_game(force=True) is False:
             raise Intervention("未能切回游戏窗口，停止转向。")
         return _send(ctypes.windll.user32.mouse_event, 0x0001, dx, 0, 0, 0)
-    return _send(auto.input_handler.mouse_move_relative, dx, 0)
+    try:
+        moved = auto.input_handler.mouse_move_relative(dx, 0)
+    except InputInterrupted as exc:
+        # 仅处理后台明确取消、且复查确认已失去前台的情形，其他输入异常照常上报。
+        if str(exc) == "无法安全切换游戏到前台，转视角已取消":
+            _check_desktop()
+        raise
+    if moved is False:
+        _check_desktop()
+    return moved is not False
 
 
 def turn_left():

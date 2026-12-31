@@ -158,7 +158,9 @@ def _final_boss_info(frame, mode):
             and frame.has("弱化效果", area=(660, 260, 1100, 410))
             and frame.has("在第三位面【首领】区域挑战首领", area=(680, 310, 1550, 640), contains=True)
             and frame.has("回响推演", area=(680, 400, 1530, 640), contains=True)
-            and frame.has("弱点", area=(775, 670, 1040, 795))
+            # 等级、弱点和第一个属性图标有时会合并成「等级95弱点@」。
+            and any(re.fullmatch(r"(?:等级[0-9]{1,3})?弱点@?", row.text)
+                    for row in frame.texts((775, 670, 1040, 795)))
             and frame.has("确认", area=(1210, 675, 1580, 795))
             and not frame.has("取消", "消耗", "放弃", "结算", "购买", contains=True))
 
@@ -676,11 +678,12 @@ def explore(mode, ledger):
                     log.info(f"寰宇蝗灾进入区域「{area}」")
                     last_area = area
         try:
-            if mode == SWARM:
-                if frame.has("选择移动目标", area=(640, 80, 1260, 190)):
-                    for name in tuple(goal):
-                        if name.startswith(("exit_", "enemy_", "revive_")):
-                            goal.pop(name)
+            if frame.has("选择移动目标", area=(640, 80, 1260, 190)):
+                # 新区域重新判断桌面和路径，不能沿用上一区域的键盘探路次数。
+                for name in tuple(goal):
+                    if name.startswith(("exit_", "enemy_", "revive_")):
+                        goal.pop(name)
+                if mode == SWARM:
                     for label in frame.texts((420, 398, 870, 492)):
                         name = label.text.strip("【「[").split("·")[0]
                         if name in SWARM_PATHS and "·" in label.text:

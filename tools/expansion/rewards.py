@@ -6,13 +6,15 @@ from module.logger import log
 
 from . import chapters
 from .actions import Intervention, click, drag, key, observe, sleep
-from .goals import GOLD, GROUPS, INDEX, SWARM, _clean, catalog_page, chapter_popup, chapter_rows, trail_detail, trail_nodes
+from .goals import (DICE, GOLD, GROUPS, INDEX, JADE_CHALLENGE, SWARM, TRAIL_REWARDS, _clean, catalog_page,
+                    challenge_level, chapter_popup, chapter_rows, secret_rows, trail_detail, trail_nodes)
 
 
 TITLE = (48, 18, 446, 127)
 SIDE = (42, 202, 417, 790)
 TAB = (450, 100, 1470, 190)
 CATALOGS = ("图鉴", *INDEX)
+ROW_REWARDS = ("章节收集奖励", "秘闻奖励", "测试", "难题")
 
 
 def _verify_uid(frame, ledger):
@@ -100,6 +102,7 @@ def _arrive(mode, ledger, expected, *, node_reward=None):
                 if node_reward:
                     log.info(f"行者之道「{node_reward}」额外奖励到账：" +
                              " ".join(l.text for l in frame.texts((300, 410, 1630, 710))))
+                    ledger.record_trail_gift(node_reward)
                     node_reward = None
                 click(*close.point)
             continue
@@ -110,11 +113,27 @@ def _arrive(mode, ledger, expected, *, node_reward=None):
     raise Intervention(f"未能确认「{mode}」的奖励页面，请回到该玩法主页后继续。")
 
 
-def _chapter_button(frame):
-    for name, y in chapter_rows(frame):
-        button = frame.find("领取", "领取奖励", area=(1310, y - 27, 1495, y + 27))
-        if button and 353 <= y <= 798:
-            return name, button
+def _row_button(frame, page):
+    """只领能确认对应星琼目标的行。侧栏同时显示多个分组，不能据此判断选中了哪组。"""
+    if page in ("章节收集奖励", "秘闻奖励"):
+        rows = chapter_rows(frame) if page == "章节收集奖励" else secret_rows(frame)
+        for name, y in rows:
+            button = frame.find("领取", "领取奖励", area=(1310, y - 27, 1495, y + 27))
+            if button and 353 <= y <= 798:
+                return name, button
+        if page == "秘闻奖励":
+            return "全部", frame.find("领取", area=(514, 721, 725, 823))
+    else:
+        for button in frame.texts((1650, 210, 1860, 1020)):
+            if button.text != "领取":
+                continue
+            y = button.point[1]
+            task = "".join(_clean(l.text) for l in frame.texts((447, y-40, 1340, y+41)))
+            if page == "难题" and 1 <= (level := challenge_level(task)) <= JADE_CHALLENGE:
+                return level, button
+            if page == "测试" and "自定义" in task and "通关" in task and "折磨" not in task and "难题" not in task:
+                if die := next((name for name in DICE if name in task), None):
+                    return die, button
     return "", None
 
 
@@ -135,17 +154,14 @@ def _extra_gift(frame):
 def _claim(frame, mode, ledger):
     _verify_uid(frame, ledger)
     page = _page(frame, mode)
-    if not page or page in ("主页", "模拟宇宙", "章节条件"):
+    if not page or page in ("主页", "模拟宇宙", "章节条件", "奖励一览", "行者之道·远行", "行者之道", "觐见行迹"):
         return frame
     for _ in range(20):
-        button = frame.find("一键领取", "全部领取", "领取全部", area=(1030, 833, 1900, 1050))
-        if not button:
-            button = frame.find("领取", area=(1380, 205, 1890, 1030))
-        if not button and page == "秘闻奖励":
-            button = frame.find("领取", area=(514, 721, 725, 823))
-        if page == "章节收集奖励":
-            chapter, button = _chapter_button(frame)
-        if page == "节点详情":
+        if page in ROW_REWARDS:
+            row, button = _row_button(frame, page)
+        elif page == "节点详情":
+            if trail_detail(frame)[0] not in TRAIL_REWARDS:
+                return frame
             button = frame.find("领取", "领取奖励", area=(1300, 460, 1880, 1010))
             if not button and _extra_gift(frame):
                 current = observe()
@@ -156,6 +172,10 @@ def _claim(frame, mode, ledger):
                 if not click(1824, 984):
                     raise Intervention("未能点击行者之道额外奖励，请核实礼盒状态。")
                 return _arrive(mode, ledger, {page, "行者之道"}, node_reward=trail_detail(current)[0])
+        else:
+            button = frame.find("一键领取", "全部领取", "领取全部", area=(1030, 833, 1900, 1050))
+            if not button:
+                button = frame.find("领取", area=(1380, 205, 1890, 1030))
         if not button:
             return frame
         # 弹窗和奖励列表都可能被切换。再次截屏确认按钮和位置。
@@ -164,8 +184,10 @@ def _claim(frame, mode, ledger):
         x, y = button.point
         if _page(current, mode) != page or not current.has(button.text, area=(x-28, y-20, x+29, y+21)):
             return _arrive(mode, ledger, {page})
-        if page == "章节收集奖励" and _chapter_button(current)[0] != chapter:
-            return _arrive(mode, ledger, {page})
+        if page in ROW_REWARDS:
+            fresh_row, fresh = _row_button(current, page)
+            if fresh_row != row or not fresh or abs(fresh.point[0]-x) > 28 or abs(fresh.point[1]-y) > 20:
+                return _arrive(mode, ledger, {page})
         if page == "节点详情" and trail_detail(current)[0] != trail_detail(frame)[0]:
             raise Intervention("行者之道当前选中的节点发生变化，已停止领取。")
         click(x, y)
@@ -266,12 +288,19 @@ def _list(frame, mode, ledger, scroll=True, *, stop=None):
     page = _page(frame, mode)
     frame = _claim(frame, mode, ledger)
     if scroll and not frame.has("未解锁", area=(1640, 225, 1910, 1020)):
-        for _ in range(5 if page == "章节收集奖励" else 3):
+        for _ in range({"章节收集奖励": 5, "秘闻奖励": 14}.get(page, 3)):
             if stop and stop(frame):
                 break
             before = _rows(frame)
             if page == "章节收集奖励":
                 drag(907, 749, 907, 419)
+            elif page == "难题" and ledger._jade_claimed("初级难题"):
+                break
+            elif page == "秘闻奖励":
+                # 跳过材料后，后续星琼档可能仍在下方。每次滚两行，遇到未解锁档即停。
+                if ledger._claimed("秘闻") or frame.has("进行中", area=(1310, 350, 1495, 800)):
+                    break
+                drag(1190, 733, 1190, 453)
             else:
                 drag(1160, 869, 1160, 316)
             sleep(.65)
@@ -295,7 +324,8 @@ def _trail(frame, ledger):
             break
         available = [(state == "进行中", name, x, y)
                      for name, (x, y), state in trail_nodes(frame)
-                     if _selectable_node(frame, x, y, state) and name not in visited and y >= 298]
+                     if name in TRAIL_REWARDS and _selectable_node(frame, x, y, state)
+                     and name not in visited and y >= 298]
         if not available:
             # 上方仍有进行中的分支时，下方也可能已有新节点。不要在第一处「进行中」停止。
             if visited and not any(y >= 700 for _, (_, y), _ in trail_nodes(frame)):
@@ -355,7 +385,7 @@ def _open_gold_rewards(frame, ledger):
 
 
 def _gold(frame, ledger):
-    for tab, categories in (("测试", (*GROUPS, "命途测试")), ("难题", ("初级难题", "进阶难题"))):
+    for tab, categories in (("测试", GROUPS), ("难题", ("初级难题",))):
         if _page(frame, GOLD) != tab:
             title = frame.find(tab, area=TAB)
             if not title:
@@ -440,8 +470,7 @@ def audit(frame, mode, ledger):
                 frame = _return(_gold(frame, ledger), mode, ledger)
         links = (("骰面图鉴", (335, 180, 870, 380)), ("解锁进度", (1150, 510, 1630, 735)))
     else:
-        links = (("玩法奖励", (30, 900, 370, 1040)),
-                  ("行者之道", (150, 120, 1780, 780)), ("觐见行迹", (150, 120, 1780, 780)),
+        links = (("行者之道", (150, 120, 1780, 780)), ("觐见行迹", (150, 120, 1780, 780)),
                   ("寰宇蝗灾章节", (180, 130, 1750, 780)), ("解锁进度", (1150, 510, 1630, 735)))
     for name, area in links:
         button = frame.find(name, area=area)
@@ -459,9 +488,8 @@ def audit(frame, mode, ledger):
         elif _page(frame, mode) == "秘闻" and frame.has("解锁进度", area=(1440, 855, 1870, 1008), contains=True):
             click(1790, 939)
             frame = _arrive(mode, ledger, ())
-            frame = _claim(frame, mode, ledger)
-        elif mode == SWARM and _page(frame, mode) in ("奖励一览", "行者之道·远行"):
-            frame = _list(frame, SWARM, ledger)
+            if _page(frame, mode) == "秘闻奖励":
+                frame = _list(frame, mode, ledger)
         elif mode == SWARM and _page(frame, mode) in ("觐见行迹", "行者之道"):
             trail = frame.find("行者之道", area=(45, 130, 1880, 1040))
             if trail and _page(frame, mode) == "觐见行迹":

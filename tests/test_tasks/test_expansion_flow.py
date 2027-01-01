@@ -174,6 +174,31 @@ def test_no_new_run_when_all_rewards_confirmed_after_audit(ui, ledger, monkeypat
     ui.click.assert_not_called()
 
 
+@pytest.mark.parametrize("mode", [GOLD, SWARM])
+def test_unconfirmed_receipts_stop_at_home_after_audit(ui, tmp_path, mode):
+    book = Ledger(tmp_path, "123456789", mode)
+    book.data["counts"].update(首通=[5, 5, False], 章节=[13, 13, False], 秘闻=[28, 28, False],
+                                测试=[12, 12, False], 初级难题=[6, 12, False])
+    ui.observe.return_value = home(mode)
+    with pytest.raises(Intervention, match="星琼"):
+        flow.explore(mode, book)
+    ui.audit.assert_called_once()
+    ui.click.assert_not_called()
+    assert not book.complete()
+
+
+def test_last_swarm_clear_read_on_difficulty_page_does_not_start_run(ui, tmp_path):
+    book = Ledger(tmp_path, "123456789", SWARM)
+    for level in range(1, 5):
+        book._record_first(level, True)
+    ui.observe.return_value = frame((SWARM, 153, 80), ("难度Ⅴ", 1366, 120), ("首次通关奖励", 1270, 254),
+                                    ("已领取", 1270, 400), ("下载初始角色", 1541, 962))
+    with pytest.raises(Intervention, match="星琼"):
+        flow.explore(SWARM, book)
+    assert book._claimed("首通")
+    ui.click.assert_not_called()
+
+
 def test_stalled_home_never_repeats_audit_or_start(ui, ledger):
     ui.observe.return_value = home()
     with pytest.raises(Intervention):
@@ -387,6 +412,13 @@ def test_initial_party_requires_all_four_occupied_slots(ui):
             with pytest.raises(Intervention, match="四人"):
                 flow.setup(view, SWARM, {})
     ui.click.assert_called_once_with(1618, 983)
+
+
+@pytest.mark.parametrize("die,group", [("投资出售", 2), ("数据膨胀", 3)])
+def test_dice_tab_matches_test_group(ui, die, group):
+    assembly = frame((GOLD, 153, 52), ("骰面装配", 153, 80), ("事件推演", 908, 154))
+    assert flow.setup(assembly, GOLD, {"die": die})
+    ui.click.assert_called_once_with(255 + 126 * group, 152)
 
 
 def test_unavailable_advanced_die_does_not_fall_back_to_equipped_die(ui):

@@ -20,15 +20,23 @@ SWARM = "寰宇蝗灾"
 PATHS = ("毁灭", "巡猎", "存护", "记忆", "虚无", "丰饶", "欢愉")
 SWARM_PATHS = (*PATHS, "繁育")
 GOLD_PATHS = (*SWARM_PATHS, "智识")
-DICE = ("扑满推演", "行者共生", "事件推演", "战斗推演", "倒计时", "琥珀障壁",
-        "数据膨胀", "投资出售", "追猎", "奇物推演", "公司时刻", "超距信标")
-# 测试时优先同时覆盖不同的认知区间。画面有明确难度要求时以要求为准。
-TEST_LEVELS = (1, 1, 2, 2, 3, 3, 4, 4, 4, 4, 4, 4)
+# 四组自定义骰的测试分别要求难度Ⅰ至Ⅳ。装配页与排程使用同一张表。
+DICE_GROUPS = (("扑满推演", "行者共生", "超距信标"), ("事件推演", "战斗推演", "追猎"),
+               ("倒计时", "琥珀障壁", "投资出售"), ("公司时刻", "奇物推演", "数据膨胀"))
+TEST_LEVELS = {die: level for level, group in enumerate(DICE_GROUPS, 1) for die in group}
+DICE = tuple(TEST_LEVELS)
 INDEX = ("祝福图鉴", "奇物图鉴", "事件图鉴")
+# 保留完整的游戏栏目供 OCR 和旧账本使用。只有含星琼的目标参与排程与完成判断。
 SECTIONS = {
     GOLD: ("首通", "秘闻", "测试", "命途测试", "初级难题", "进阶难题", "骰面图鉴", *INDEX),
     SWARM: ("首通", "章节", "行者之道", "远行", *INDEX),
 }
+JADE_SECTIONS = {
+    GOLD: ("首通", "秘闻", "测试", "初级难题", "骰面图鉴", *INDEX),
+    SWARM: ("首通", "章节", "行者之道", *INDEX),
+}
+JADE_CHALLENGE = 6
+JADE_SECRETS = (1, 5, 9, 13, 17, 21, 25)
 TOTALS = {"首通": {5}, "秘闻": {28}, "章节": {13, 14}, "测试": {12}, "命途测试": {9},
           "初级难题": {12}, "进阶难题": {13}, "行者之道": {24, 31}, "远行": {10}}
 GROUPS = ("信标", "区域", "知识", "异质")
@@ -153,6 +161,26 @@ def _level(text):
     if not match:
         return 0
     return LEVELS.get(match[1], int(match[1]) if match[1].isdigit() else 0)
+
+
+def challenge_level(text):
+    """初级难题整行匹配，排除同等级的进阶骰子和命途任务。"""
+    match = re.fullmatch(r"在折磨难度,?难题等级(?:大于等于|≥)([1-9]|1[0-2])时通关", text)
+    return int(match[1]) if match else 0
+
+
+def secret_rows(frame):
+    """秘闻右栏每隔四档有 120 星琼。编号漏读时可按首件奖励定位，但不能推算档位。"""
+    numbers = [(int(t), l.point[1]) for l in frame.texts((809, 345, 870, 818))
+               if re.fullmatch(r"[1-9]|1\d|2[0-8]", t := _clean(l.text))]
+    amounts = [(t, l.point[1] - 28) for l in frame.texts((922, 345, 994, 818))
+               if (t := _clean(l.text)).isdigit()]
+    for n, y in numbers:
+        if n in JADE_SECRETS and all(t == "120" for t, py in amounts if abs(py - y) <= 22):
+            yield n, y
+    for t, y in amounts:
+        if t == "120" and not any(abs(py - y) <= 22 for _, py in numbers):
+            yield 0, y
 
 
 def _checkmark(frame, y, center=1764):
@@ -307,11 +335,17 @@ class Ledger:
                          swarm_path_wins=[])
         if mode == SWARM:
             self.data.update(trail_points={}, locked_chapters=[], chapter_requirements={})
+        else:
+            self.data.update(secret_rows=[], secret_total=False, challenge_unlocked=False)
         if self.file and self.file.is_file():
             record = json.loads(self.file.read_text(encoding="utf-8"))
             if not isinstance(record, dict) or record.get("mode") != mode or record.get("uid") != self.uid:
                 raise ValueError("扩展玩法进度与当前账号或玩法不符")
             self.data.update(record)
+            # 旧版曾把「解锁所有秘闻」的总奖当作整栏已领。保留总奖，重新核实七个独立档位。
+            if mode == GOLD and "secret_rows" not in record and self._claimed("秘闻"):
+                self.data["secret_total"] = True
+                self.data["counts"]["秘闻"][2] = False
 
     def _save(self):
         if self.file:
@@ -375,6 +409,11 @@ class Ledger:
         if len(cleared) >= self.data["counts"].get("首通", [0])[0]:
             self._record("首通", [len(cleared), 5, set(receipts) == set(range(1, 6))])
 
+    def record_trail_gift(self, name):
+        if self.mode == SWARM and name in TRAIL_REWARDS:
+            self.data["nodes"][name] = "已领取"
+            self._save()
+
     def account_matches(self, frame, *, require_visible=False):
         if not self.file:
             return not require_visible
@@ -402,12 +441,7 @@ class Ledger:
             return
         if (self.mode == GOLD and frame.has("进度奖励", area=(400, 238, 730, 338))
                 and frame.has("解锁所有秘闻", area=(417, 502, 815, 652), contains=True)):
-            area = (510, 745, 730, 813)
-            if frame.has("领取", "进行中", area=area):
-                if self._full("秘闻"):
-                    self._record("秘闻", [28, 28, False], pending=True)
-            elif frame.has("已领取", area=area) and frame.has("28/28", area=(483, 440, 729, 550)):
-                self._record("秘闻", [28, 28, True])
+            self._read_secrets(frame)
             self._save()
             return
         mode_page = self.mode in heading or any(t in heading for t in (
@@ -423,6 +457,8 @@ class Ledger:
         if self.mode == SWARM:
             self.data["trail_points"].update(chapters.trail_points(frame))
             for name, _, status in trail_nodes(frame):
+                if status == "已完成" and self.data["nodes"].get(name) == "已领取":
+                    continue
                 self.data["nodes"][name] = status
             if detail := trail_detail(frame):
                 name, requirement = detail
@@ -446,6 +482,7 @@ class Ledger:
                 if frame.has("初级难题", area=(42, 202, 417, 790)):
                     if frame.has("第五难度后解锁", area=(440, 155, 1810, 315), contains=True):
                         self.data["challenge_locked"] = True
+                        self.data["challenge_unlocked"] = False
                     elif (frame.has("0/1", "已领取", "领取", area=(1650, 210, 1860, 1020))
                           or self.data["counts"].get("初级难题", [0])[0]):
                         self.data["challenge_locked"] = False
@@ -524,17 +561,47 @@ class Ledger:
         if name in CHAPTERS and name not in self.data["locked_chapters"]:
             self.data["locked_chapters"].append(name)
 
+    def _read_secrets(self, frame):
+        # 左侧总奖和右侧七档星琼分别领取，单独看到总奖不能证明逐档已领。
+        area = (510, 745, 730, 813)
+        count = "".join(_clean(l.text) for l in sorted(frame.texts((483, 440, 729, 550)), key=lambda l: l.point[0]))
+        if progress := _counter("秘闻", "秘闻" + count):
+            self._record("秘闻", progress)
+        pending = frame.has("领取", "进行中", area=area)
+        if pending:
+            self.data["secret_total"] = False
+        elif frame.has("已领取", area=area) and self._full("秘闻"):
+            self.data["secret_total"] = True
+        receipts = set(self.data["secret_rows"])
+        for number, y in secret_rows(frame):
+            if frame.has("领取", "进行中", area=(1320, y-30, 1495, y+30)):
+                pending = True
+                receipts.discard(number)
+            elif number and _checkmark(frame, y, center=1405):
+                receipts.add(number)
+        self.data["secret_rows"] = sorted(receipts)
+        if self._full("秘闻"):
+            received = self.data["secret_total"] and receipts.issuperset(JADE_SECRETS) and not pending
+            self._record("秘闻", [28, 28, received], pending=pending)
+
     def _read_test(self, frame, text, y):
         area = (1650, y - 40, 1860, y + 40)
         claimed = frame.has("已领取", area=area) or _checkmark(frame, y)
         level = re.search(r"难题(?:等级)?(?:大于等于|≥)?(\d{1,2})(?!\d)", text)
-        if level and claimed and "自定义" not in text and 1 <= int(level[1]) <= 12:
-            # 难题等级 12 的勾不能证明下面的所有奖励均已领取。
-            if re.fullmatch(r"在折磨难度,?难题等级(?:大于等于|≥)\d{1,2}时通关", text):
-                number = int(level[1])
+        if number := challenge_level(text):
+            if not self.data["challenge_locked"] and frame.has("0/1", "未完成", area=area):
+                self.data["challenge_unlocked"] = True
+            if claimed or frame.has("领取", "可领取", area=area):
                 self.data["challenge"] = max(self.data["challenge"], number)
-                if number not in self.data["challenge_rows"]:
-                    self.data["challenge_rows"].append(number)
+                receipts = self.data["challenge_rows"]
+                if claimed and number not in receipts:
+                    receipts.append(number)
+                if not claimed:
+                    if number in receipts:
+                        receipts.remove(number)
+                    if "初级难题" in self.data["counts"]:
+                        self.data["counts"]["初级难题"][2] = False
+            return
         if level and int(level[1]) == 10 and re.search(r"[三3]个不同命途", text):
             if claimed or frame.has("0/3", "1/3", "2/3", area=area):
                 self._record_row("进阶难题", "advanced", "不同命途", 0 if claimed else 10)
@@ -546,7 +613,7 @@ class Ledger:
             if name:
                 key = "advanced" if level or "折磨" in text else "tests"
                 self._record_row("进阶难题" if key == "advanced" else "测试", key, name,
-                                 0 if claimed else _level(text) or (5 if key == "advanced" else 1))
+                                 0 if claimed else _level(text) or (5 if key == "advanced" else TEST_LEVELS[name]))
         elif "命途" in text:
             name = next((p for p in GOLD_PATHS if p in text), None)
             if name:
@@ -614,8 +681,22 @@ class Ledger:
             return all(self.data["journey"].get(k) == 0 for k in (*SWARM_PATHS, "常规", "隐藏"))
         return section == "测试" and all(self.data["tests"].get(die) == 0 for die in DICE)
 
+    def _challenge_progress(self):
+        # 通关高档可解锁低档，但每档是否已领要单独核实。
+        return min(JADE_CHALLENGE, max(self.data["counts"].get("初级难题", [0])[0],
+                                       self.data["challenge"], *self.data["challenge_rows"]))
+
+    def _jade_claimed(self, section):
+        if self._claimed(section):
+            return True
+        if section == "初级难题":
+            return set(self.data["challenge_rows"]).issuperset(range(1, JADE_CHALLENGE + 1))
+        if section == "行者之道":
+            return all(self.data["nodes"].get(name) == "已领取" for name in TRAIL_REWARDS)
+        return False
+
     def complete(self) -> bool:
-        return bool(self.file and all(self._claimed(section) for section in SECTIONS[self.mode]))
+        return bool(self.file and all(self._jade_claimed(section) for section in JADE_SECTIONS[self.mode]))
 
     def record_requirement(self, frame, name):
         if self.mode != SWARM or not self.account_matches(frame):
@@ -630,7 +711,7 @@ class Ledger:
 
     def chapter_targets(self):
         """按缺口和位面排序。达标只表示可以尝试，解锁仍要回奖励列表确认。"""
-        if self.mode != SWARM or self._full("章节"):
+        if self.mode != SWARM or self._full("章节") or self._claimed("章节"):
             return []
         targets = []
         for name in self.data["locked_chapters"]:
@@ -644,7 +725,7 @@ class Ledger:
         return sorted(targets)
 
     def _chapter_goal(self, active, path):
-        if self._full("章节"):
+        if self._full("章节") or self._claimed("章节"):
             return None
         if "序" in self.data["locked_chapters"]:
             return 1, path, "章节「序」，" + chapters.PROLOGUE
@@ -680,123 +761,126 @@ class Ledger:
         plan = self.data["node_details"].get(node) or plan
         return _level(plan) or level, preferred or path, f"{purpose}，行者之道，{node}，{plan}"
 
-    def goal(self) -> dict:
+    def _gold_goal(self, path):
         runs, wins = self.data["runs"], self.data["wins"]
-        path = PATHS[runs % len(PATHS)]
-        die = ""
-        challenge = 0
-        difficulty = min(5, max(wins, self.data["cleared"]) + 1)
-        if self._full("首通"):
-            difficulty = 5
-        if self.mode == GOLD:
-            tests = self.data["tests"]
-            # 智识需完成秘闻和终局后才能用。提前轮到它会一直回退至同一个已测命途。
-            available = GOLD_PATHS if self._full("秘闻") else GOLD_PATHS[:-1]
-            paths = [p for p in available if self.data["paths"].get(p, 1)]
-            if paths:
-                path = paths[runs % len(paths)]
-            missing = [d for d in DICE if tests.get(d, 1)]
-            pending = [d for d in missing if d in tests]
-            # 某一骰子/命途可能仍被锁定。完成一轮后给首通、秘闻、难题保留机会。
-            if missing and not self._full("测试") and (wins < len(DICE) or pending and runs % 4 == 1):
-                options = pending + [d for d in missing if d not in tests]
-                turn = runs if wins < len(DICE) else runs // 4
-                die = options[turn % len(options)]
-                difficulty = tests.get(die, TEST_LEVELS[DICE.index(die)])
-                if self.data["cleared"] >= 4 or wins >= 6:
-                    difficulty = max(difficulty, self.data["paths"].get(path, 1))
-                target = f"测试「{die}」，按自我认知推荐区间收集秘闻"
-            elif (not self._full("命途测试") and (wins < 15 or runs % 4 == 2)
-                  and (pending_paths := [p for p in paths if self.data["paths"].get(p)])):
-                turn = runs if wins < 15 else runs // 4
-                path = pending_paths[turn % len(pending_paths)]
-                difficulty = self.data["paths"][path]
-                die, target = "事件推演", f"命途测试，使用「{path}」命途通关"
-            elif not self._full("秘闻") and (wins < 14 or runs % 4 == 0):
-                difficulty, die = 4, "数据膨胀"
-                target = "按自我认知推荐区间补秘闻和骰面图鉴"
-            elif self.data["challenge_locked"] or (not self._full("首通") and self.data["cleared"] < 5 and wins < 15):
-                die = "公司时刻"
-                target = f"难度{difficulty}首通"
-            elif not self._full("初级难题") and self.data["challenge"] < 12 and (
-                    "初级难题" in self.data["counts"] or wins < 21):
-                difficulty, die = 5, "公司时刻"
-                current = self.data["counts"].get("初级难题")
-                challenge = min(12, current[0] + 1 if current else max(self.data["challenge"] + 1, 2 * max(1, wins - 14)))
-                target = f"难题等级{challenge}"
-            elif not self._full("进阶难题"):
-                options = [d for d in DICE if self.data["advanced"].get(d, 1)]
-                difficulty, challenge = 5, 10
-                die = options[runs % len(options)] if options else "公司时刻"
-                target = f"进阶难题，使用「{die}」"
-                if self.data["advanced"].get("不同命途", 10):
-                    path = PATHS[runs % len(PATHS)]
-                    target += f"和「{path}」命途，轮换补齐三种命途"
-            else:
-                difficulty, die, target = 1, "事件推演", "补齐图鉴和未领取奖励"
+        counts = self.data["counts"]
+        tests = self.data["tests"]
+        missing = [d for d in DICE if tests.get(d, 1)] if not self._full("测试") else []
+        pending = [d for d in missing if d in tests]
+        progress = self._challenge_progress()
+        # 初级难题已开放就不再冲普通Ⅴ。各档首通奖励仍须单独核实。
+        cleared = (self._full("首通") or self.data["cleared"] == 5
+                   or self.data["challenge_unlocked"] or progress > 0)
+        # 奖励页始终未读到时，只按胜场试跑一轮，不据此确认解锁或领取。
+        if wins >= len(DICE) and not pending and "测试" not in counts:
+            missing = []
+        secrets = not self._full("秘闻") and (wins < 14 or "秘闻" in counts)
+        first = not cleared and (wins < 15 or self.data["challenge_locked"])
+        challenge = cleared and progress < JADE_CHALLENGE and not self.data["challenge_locked"]
+        # 若某颗骰子仍锁定，穿插推进秘闻、首通和初级难题。
+        alternate = wins >= len(DICE) and (secrets or first or challenge)
+        if missing and (not alternate or runs % 4 == 1):
+            options = pending + [d for d in missing if d not in tests]
+            die = options[(runs // 4 if alternate else runs) % len(options)]
+            # 旧账本在没有读到任务门槛时默认填Ⅰ。至少达到该组门槛，不受命途测试影响。
+            difficulty = max(TEST_LEVELS[die], tests.get(die, 0))
+            target = f"测试「{die}」" + ("，按自我认知推荐区间收集秘闻" if secrets else "")
+        elif secrets and (wins < 14 or runs % 4 == 0 or not (first or challenge)):
+            difficulty, die, target = 4, "数据膨胀", "按自我认知推荐区间补秘闻和骰面图鉴"
+        elif first:
+            difficulty = min(5, max(wins, self.data["cleared"]) + 1)
+            die, target = "公司时刻", f"难度{difficulty}首通"
+        elif challenge:
+            return dict(path=path, target=f"初级难题等级{progress + 1}", difficulty=5, die="公司时刻",
+                        challenge=progress + 1)
         else:
-            trail = self.data["trail"]
-            # 冒险区域需要手动完成，保留节点记录，继续安排其他可自动推进的任务。
-            deferred = "黑网大探险烁金风潮"
-            if "冒险" in trail or deferred in trail:
-                trail = ""
-            details = self.data["node_details"]
-            active = sorted(name for name, state in self.data["nodes"].items()
-                            if state == "进行中" and (name in TRAIL_PLANS or name in details)
-                            and name != deferred and "冒险" not in name and "冒险" not in details.get(name, ""))
-            journey = self.data["journey"]
-            pending = [p for p in SWARM_PATHS if journey.get(p, 1)]
-            # 以各档奖励实况为准。重复胜场和通关高难度都不能证明低难度已领奖。
-            missing = [i for i in range(1, 6) if i not in self.data["first_claims"]]
-            if chapter := self._chapter_goal(active, path):
-                difficulty, path, target = chapter
-            elif self.data.get("first_page_seen") and missing and not self._claimed("首通"):
-                difficulty = missing[0]
-                path = "毁灭"
-                target = f"难度{difficulty}首通，优先走向首领"
-            elif (not missing and not self._full("远行") and
-                  (available := [p for p in pending if p not in self.data["swarm_path_wins"]
-                                 and (p != "繁育" or self._full("章节") or p in journey)])):
-                # 已领完首通才改排命途。远行未核实的胜利只用于排程，不算作领取凭据。
-                reported = [p for p in available if journey.get(p) == 1]
-                pool = reported or available
-                path = pool[(runs - wins) % len(pool)]
-                difficulty, target = 5, f"行者之道·远行，使用「{path}」命途通过难度Ⅴ"
-            elif active and not self._full("行者之道") and runs % 4 != 3:
-                node = active[(runs - runs // 4) % len(active)]
-                difficulty, preferred, plan = TRAIL_PLANS.get(node, (1, "", ""))
-                if node in details:
-                    plan = details[node]
-                    difficulty = _level(plan) or difficulty
-                path = preferred or path
-                target = f"行者之道，{node}，{plan}"
-                if node in ("生物学大爆炸", "银河最高消费记录") and {"生物学大爆炸", "银河最高消费记录"}.issubset(active):
-                    target = "行者之道，生物学大爆炸和银河最高消费记录，优先战斗区域并强化祝福"
-            elif trail and not self._full("行者之道") and runs % 4 != 3:
-                difficulty = _level(trail) or difficulty
-                for keyword, preferred in (("扑满", "巡猎"), ("空白", "虚无"),
-                                           ("碎片", "存护"), ("倒计时", "巡猎"), ("战斗", "毁灭")):
-                    if keyword in trail:
-                        path = preferred
-                        break
-                target = f"行者之道，{trail}"
-            elif (missing and pending and not self._full("远行") and (journey or self._full("章节"))
-                  and not (journey.get("隐藏") and runs % 4 == 2)):
-                turn = runs // 4 if trail and not self._full("行者之道") else runs
-                path = pending[turn % len(pending)]
-                difficulty, target = 5, f"行者之道·远行，使用「{path}」命途通过难度Ⅴ"
-            elif not self._full("首通") and wins < 5:
-                target = f"难度{difficulty}首通，同时推进「行者之道」"
-            elif not self._full("行者之道"):
-                if journey.get("隐藏"):
-                    difficulty, target = 1, f"隐藏行者之道，优先累计「{path}」的命途抉择"
-                else:
-                    target = "行者之道，核对可推进的节点和行迹点数"
-            elif not self._full("章节"):
-                difficulty, target = 1, "按觐见行迹要求通过位面，解锁章节"
-            else:
-                difficulty, target = 1, "优先收集未解锁的图鉴"
-        return dict(path=path, target=target, difficulty=difficulty, die=die, challenge=challenge)
+            return None
+        return dict(path=path, target=target, difficulty=difficulty, die=die, challenge=0)
+
+    def _swarm_goal(self, path):
+        runs = self.data["runs"]
+        nodes, details = self.data["nodes"], self.data["node_details"]
+        # 常规点亮只影响排程，不能代替额外奖励回执。31 项的总进度还包括隐藏节点。
+        regular_done = (self._full("行者之道") or self.data["journey"].get("常规") == 0
+                        or all(nodes.get(n) in ("已完成", "已领取", "待领取", "可领取", "领取奖励")
+                               for n in TRAIL_REWARDS))
+        active = [] if regular_done else sorted(
+            name for name in TRAIL_PLANS if nodes.get(name) == "进行中" and "冒险" not in details.get(name, ""))
+        trail = self.data["trail"]
+        # 旧账本可能只记录了一行践行方式。冒险需手动，隐藏抉择只为章节补点。
+        if regular_done or any(k in trail for k in ("冒险", "黑网大探险", "隐藏", "远行", "抉择", "点亮")):
+            trail = ""
+        missing = [level for level in range(1, 6) if level not in self.data["cleared_levels"]
+                   and level not in self.data["first_claims"] and not self._full("首通")]
+        if chapter := self._chapter_goal(active, path):
+            difficulty, path, target = chapter
+        elif self.data.get("first_page_seen") and missing:
+            difficulty, path, target = missing[0], "毁灭", f"难度{missing[0]}首通，优先走向首领"
+        elif active:
+            node = active[runs % len(active)]
+            difficulty, preferred, plan = TRAIL_PLANS[node]
+            plan = details.get(node) or plan
+            difficulty, path = _level(plan) or difficulty, preferred or path
+            target = f"行者之道，{node}，{plan}"
+            if node in ("生物学大爆炸", "银河最高消费记录") and {"生物学大爆炸", "银河最高消费记录"}.issubset(active):
+                target = "行者之道，生物学大爆炸和银河最高消费记录，优先战斗区域并强化祝福"
+        elif trail and _level(trail):
+            difficulty = _level(trail)
+            for keyword, preferred in (("扑满", "巡猎"), ("空白", "虚无"),
+                                       ("碎片", "存护"), ("倒计时", "巡猎"), ("战斗", "毁灭")):
+                if keyword in trail:
+                    path = preferred
+                    break
+            target = f"行者之道，{trail}"
+        elif missing and self.data["wins"] < 5:
+            # 从未识别到首通页时，逐档尝试，不能每局都重复第一档。
+            difficulty = next((n for n in missing if n > self.data["wins"]), missing[0])
+            target = f"难度{difficulty}首通，同时推进「行者之道」"
+        elif not self._full("章节") and not self._claimed("章节") and (
+                self.data["locked_chapters"] or "章节" in self.data["counts"]):
+            difficulty, target = 1, "按觐见行迹要求通过位面，解锁章节"
+        else:
+            return None
+        if "有机情绪大发展时代" in target:
+            # 该常规节点要求三种命途过Ⅴ。历史胜场仅帮助选命途，任务状态以节点为准。
+            available = [p for p in PATHS if p not in self.data["swarm_path_wins"]] or PATHS
+            path = available[runs % len(available)]
+        return dict(path=path, target=target, difficulty=difficulty, die="", challenge=0)
+
+    def _blessing_paths(self):
+        overall = self.data["counts"].get("祝福图鉴")
+        if not overall or overall[0] >= overall[1]:
+            return []
+        # 同一命途可能因装饰圆点多出旧记录。只用最高解锁数排程，不合并领奖凭据。
+        gaps = {}
+        for title, row in self.data["catalog"].get("祝福图鉴", {}).items():
+            path = _clean(title).lstrip("。").removesuffix("的祝福")
+            if path not in GOLD_PATHS or not isinstance(row, list) or len(row) != 3:
+                continue
+            done, total, _ = row
+            if type(done) is int and type(total) is int and 0 <= done <= total:
+                gaps[path] = min(gaps.get(path, total), total - done)
+        paths = GOLD_PATHS if self.mode == GOLD else SWARM_PATHS
+        missing = [p for p in paths if gaps.get(p)]
+        if missing or sum(gaps.values()) >= overall[1] - overall[0]:
+            return missing
+        return [p for p in paths if p not in gaps]
+
+    def goal(self) -> dict | None:
+        """只有可通过对局推进的星琼目标才开局，缺领奖回执时留在局外核对。"""
+        path = PATHS[self.data["runs"] % len(PATHS)]
+        plan = self._gold_goal(path) if self.mode == GOLD else self._swarm_goal(path)
+        if plan:
+            return plan
+        # 共享总数含其他玩法。事件和奇物只根据本玩法分栏的实际缺口排局。
+        missing = [name for name in INDEX if (tab := self._catalog_tab(name)) and tab[0] < tab[1]]
+        if paths := self._blessing_paths():
+            path = paths[self.data["runs"] % len(paths)]
+            missing.insert(0, "祝福图鉴")
+        if not missing:
+            return None
+        return dict(path=path, target="补齐" + "、".join(missing), difficulty=1,
+                    die="事件推演" if self.mode == GOLD else "", challenge=0)
 
     def finish_run(self, won: bool, *, swarm_path=None):
         self.data["runs"] += 1
@@ -810,9 +894,19 @@ class Ledger:
 
     def summary(self) -> str:
         items = []
-        for section in SECTIONS[self.mode]:
-            if self._claimed(section):
+        for section in JADE_SECTIONS[self.mode]:
+            if self._jade_claimed(section):
                 items.append(section + "已领取")
+            elif section == "初级难题":
+                progress = self._challenge_progress()
+                if progress or section in self.data["counts"]:
+                    items.append(f"{section} {progress}/{JADE_CHALLENGE}" +
+                                 (" 待核对领奖" if progress == JADE_CHALLENGE else ""))
+                else:
+                    items.append(section + "未核实")
+            elif section == "行者之道":
+                received = sum(self.data["nodes"].get(name) == "已领取" for name in TRAIL_REWARDS)
+                items.append(f"行者之道常规节点已核实领奖 {received}/{len(TRAIL_REWARDS)}")
             elif (tab := self._catalog_tab(section)) is not None:
                 if tab:
                     items.append(f"{section}（本玩法） {tab[0]}/{tab[1]}" + (" 待核对领奖" if tab[0] == tab[1] else ""))
@@ -827,4 +921,4 @@ class Ledger:
             items.append("章节条件 " + "、".join(
                 f"{name} {points}/{needed} 点（第{'一二三'[plane-1]}位面）"
                 for _, plane, name, points, needed in targets))
-        return f"{prefix}{self.mode}，已尝试 {self.data['runs']} 局。" + "，".join(items)
+        return f"{prefix}{self.mode}，已尝试 {self.data['runs']} 局。【星琼奖励】" + "，".join(items)

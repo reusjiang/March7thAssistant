@@ -7,12 +7,10 @@ from module.logger import log
 from tasks.base.universe_expansion import select_expansion, selected_expansion
 from . import audience, board, catalog, party, revival, rewards, rooms, shop
 from .actions import Intervention, check, click, drag, key, observe, sleep
-from .goals import GOLD, SWARM, SWARM_PATHS
+from .goals import DICE_GROUPS, GOLD, SWARM, SWARM_PATHS
 
 TITLE = (30, 12, 460, 124)
 BOTTOM = (1050, 835, 1910, 1060)
-DICE_GROUPS = (("行者共生", "超距信标", "扑满推演"), ("事件推演", "战斗推演", "追猎"),
-               ("倒计时", "琥珀障壁", "数据膨胀"), ("投资出售", "奇物推演", "公司时刻"))
 
 
 def enter(frame, mode, ledger=None):
@@ -106,7 +104,7 @@ def setup(frame, mode, goal):
             if goal["path"] == "智识" and not goal.get("scrolled_path"):
                 goal["scrolled_path"] = True
                 return drag(1590, 567, 1030, 567)
-            if any(phrase in goal.get("target", "") for phrase in ("命途测试", "远行", "进阶难题")):
+            if "有机情绪大发展时代" in goal.get("target", ""):
                 raise Intervention(f"目标命途「{goal['path']}」未出现，请核实解锁状态。")
             alternative = frame.find("巡猎", "毁灭", area=(45, 420, 1880, 855))
             if alternative:
@@ -554,9 +552,18 @@ def _advance_from_entrance(frame, ledger):
     return frame
 
 
+def _no_goal(ledger):
+    if ledger.complete():
+        return True
+    raise Intervention("暂无可自动推进的星琼目标，已停止开局。仍有奖励待核实，请检查进度和领取记录。")
+
+
 def explore(mode, ledger):
     frame = _resume(mode, ledger)
-    goal = ledger.goal()
+    goal = ledger.goal() or {}
+    if not goal and not rewards.is_home(frame, mode):
+        log.info(ledger.summary())
+        return _no_goal(ledger)
     actual_path = None
     watchdog = Watchdog(mode)
     unknown = 0
@@ -589,7 +596,7 @@ def explore(mode, ledger):
                 sleep(.5)
                 frame = observe()
         _guard(frame, mode, ledger)
-        if mode == SWARM:
+        if mode == SWARM and goal:
             level = getattr(ledger, "swarm_level", 0) or goal["difficulty"]
             goal["shop_enabled"] = shop.enabled(level, goal.get("target", ""))
             if slots := goal.pop("revive_requested", None):
@@ -639,6 +646,8 @@ def explore(mode, ledger):
             if ledger.complete():
                 return True
             goal = ledger.goal()
+            if not goal:
+                return _no_goal(ledger)
             log.info(f"{mode} 本轮计划：{goal['target']}，命途「{goal['path']}」")
             if not press(frame, "开始探索", "继续探索", "继续进度", area=(700, 635, 1220, 936)):
                 raise Intervention("未识别到开始或继续探索按钮。")
@@ -664,10 +673,14 @@ def explore(mode, ledger):
             lost = True
         if not frame.battle:
             ledger.observe(frame)
-            if (mode == SWARM and frame.has(mode, area=TITLE) and frame.has("下载初始角色", area=BOTTOM)
+            if (frame.has(mode, area=TITLE) and frame.has("下载初始角色", area=BOTTOM)
                     and difficulty(frame) and frame.has("首次通关奖励", area=(1130, 200, 1800, 527))):
-                ledger.swarm_level = difficulty(frame)
+                if mode == SWARM:
+                    ledger.swarm_level = difficulty(frame)
                 plan = ledger.goal()
+                if not plan:
+                    log.info(ledger.summary())
+                    return _no_goal(ledger)
                 if plan["target"] != goal["target"] or not goal.get("checked_level"):
                     goal = plan
                     goal["checked_level"] = True
@@ -725,4 +738,4 @@ def explore(mode, ledger):
                 raise Intervention("未识别到可继续的操作，保留当前画面，请检查本次运行记录。")
         sleep(.12 if goal.pop("exit_refresh", False) else 1.5 if frame.battle else .75)
         frame = observe()
-    raise Intervention("达到本轮操作次数上限，未确认已领完。")
+    raise Intervention("达到本轮操作次数上限，未确认已领完星琼奖励。")
